@@ -1,0 +1,7 @@
+{
+  "$contextual": {
+    "热层": ["MEMORY.md", "USER.md", "hot layer"],
+    "重排": ["reranker", "Qwen3-Reranker"],
+    "向量": ["embedding", "Qwen3-Embedding"]
+  }
+}

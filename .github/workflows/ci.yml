@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python core dependencies
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Release hygiene audit
+        run: node scripts/audit-privacy.mjs
+
+      - name: Run Python test suite (CPU / FTS5 mode)
+        env:
+          DSH_MEM_NO_PREWARM: "1"
+        run: python -m pytest tests/py -v
+
+      - name: Run Node plugin test suite
+        run: node --test tests/js/*.test.mjs
+
+      - name: Run CPU-only FTS5 & 30-case governance benchmark
+        run: python benchmarks/run_benchmarks.py --fts-only --output /tmp/dsh-mem-ci-bench.json

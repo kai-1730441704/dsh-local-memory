@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Memory">
+  <defs>
+    <linearGradient id="mg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34e0b4"/>
+      <stop offset="1" stop-color="#5aa9ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#070b0f"/>
+  <g fill="none" stroke="url(#mg)" stroke-width="2.4">
+    <circle cx="32" cy="32" r="19" opacity=".85"/>
+    <circle cx="32" cy="32" r="11" opacity=".5"/>
+  </g>
+  <g fill="url(#mg)">
+    <circle cx="32" cy="32" r="5.2"/>
+    <circle cx="48" cy="17" r="2.6"/>
+    <circle cx="16" cy="47" r="2.1"/>
+    <circle cx="45" cy="45" r="1.8" opacity=".8"/>
+  </g>
+  <g stroke="url(#mg)" stroke-width="1.4" opacity=".6">
+    <path d="M36 29 46 19"/><path d="M28 36 18 45"/><path d="M36 36 44 44"/>
+  </g>
+</svg>

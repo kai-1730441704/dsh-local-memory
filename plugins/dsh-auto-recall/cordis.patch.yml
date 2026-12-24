@@ -1,0 +1,4 @@
+# auto-recall 插件挂载（在 profile 的 patch 层 insert 此项即可）
+- insert:
+    - id: auto-recall
+      name: dsh-auto-recall

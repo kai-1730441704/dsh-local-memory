@@ -1,0 +1,5 @@
+# Optional local cross-encoder reranker (Qwen3-Reranker-0.6B)
+# Install CUDA-enabled PyTorch matching your GPU driver if using NVIDIA CUDA.
+-r requirements.txt
+torch>=2.4
+transformers>=4.51

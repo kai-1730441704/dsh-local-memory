@@ -1,0 +1,24 @@
+{
+  "ownerTimeZone": "Asia/Shanghai",
+  "time": {
+    "ownerZoneEnv": "DSH_OWNER_TIMEZONE",
+    "dayMs": 86400000,
+    "millisecondThreshold": 100000000000,
+    "recentDays": 6,
+    "lastWeekDays": 13
+  },
+  "recall": {
+    "workLockThreshold": 0.7,
+    "workRerank": 0.72,
+    "workCosine": 0.68,
+    "correctionTimeoutMs": 600,
+    "fallbackReserveMs": 36,
+    "lifeIntent": 3,
+    "lifeEvidenceRank": 3
+  },
+  "qwen": {
+    "maxBpeInputUnits": 4096,
+    "singleTokenNumbers": "0123456789²³¹¼½¾₀₁₂０１２３４５６７８９",
+    "singleTokenPunctuation": "·、。，：？！"
+  }
+}

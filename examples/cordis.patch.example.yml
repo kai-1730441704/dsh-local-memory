@@ -1,0 +1,29 @@
+# Example DeepSeek Harness (DSH) cordis.patch.yml snippet
+# Note: Use absolute paths for dbPath, hotDir, workerScript, and modelAssetRoot.
+
+- insert:
+    - id: memory-panel
+      name: dsh-memory-panel
+      config:
+        sandbox: true
+        # Optional overrides (defaults resolve relative to checkout / ~/.dsh/memory via os.homedir()):
+        # pythonBin: python3
+        # workerScript: /abs/path/to/dsh-local-memory/runtime/sandbox_v2/worker_v2.py
+        # dbPath: /abs/path/to/dsh-memory/mem_v2.sqlite
+        # hotDir: /abs/path/to/dsh-memory/runtime
+        # modelAssetRoot: /abs/path/to/dsh-memory/models
+        # prewarmModels: true   # Set false for pure FTS5 zero-GPU mode
+
+    - id: auto-recall
+      name: dsh-auto-recall
+      config:
+        enabled: true
+        shadow: false
+        contextualRecall: true
+        recallIntentGate: true
+        focusedRecall: true
+        recallEvidenceGate: true
+        activeRecallEnabled: true
+        allowPrivateRecall: true
+        k: 6
+        budgetTokens: 1200

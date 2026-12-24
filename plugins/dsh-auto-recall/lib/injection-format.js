@@ -1,0 +1,233 @@
+import { estimateTokens as qwenTokens } from './qwen-tokens.js';
+import { modeHeader } from './experiments.js';
+import { recallAnchors } from '../conversation.js';
+import {
+  NEEDS_LITERAL, allowsRrFastPass, answersRequestedDetail, evidenceMatcher, evidenceTerms,
+  normalizeEvidence, requestedLinks,
+} from '../evidence.js';
+import { EXCERPT, focusWindow, answerWindow } from '../window.js';
+import {
+  POLICY_QUESTION, RULE_TITLE, SUPPLEMENT_HINT, correctionOrdering, siblingEntries, selectInjectionItems,
+  withProvenance,
+} from './hot-ranking.js';
+import { ownerDate } from './_shared/owner-date.js';
+import { COMPACT_ITEM_MAX_CHARS, NON_COMPACT_ITEM_MAX_CHARS, SIBLING_MAX_CHARS } from './limits.js';
+import { TIME_POLICY } from './policy-tuning.js';
+
+// A lookahead also splits overlapping openers in runs of three or more braces.
+export function guardContextText(text) {
+  return String(text ?? '').replace(/\{(?=\{)/gu, '{ ');
+}
+
+const estimateTokens = text => qwenTokens(guardContextText(text));
+
+function fuzzyOwnerTime(saidAt, nowMs) {
+  const day = ownerDate(saidAt);
+  const today = ownerDate(nowMs);
+  if (!day || !today) return '';
+  const diffDays = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / TIME_POLICY.dayMs);
+  if (!Number.isFinite(diffDays) || diffDays <= 0) return '';
+  if (diffDays === 1) return '昨天';
+  if (diffDays === 2) return '前天';
+  if (diffDays <= TIME_POLICY.recentDays) return '前几天';
+  if (diffDays <= TIME_POLICY.lastWeekDays) return '上周';
+  return day;
+}
+
+function needsAgeNote(item, now) {
+  if (item.tier === 'C' || ['hot', 'correction'].includes(item.kind)) return false;
+  const raw = item.last_confirmed_at ?? item.confirmed_at ?? item.last_reinforced_at ?? item.said_at ?? item.mtime;
+  let stamp = Number(raw);
+  if (!Number.isFinite(stamp)) stamp = Date.parse(raw);
+  else if (stamp < TIME_POLICY.millisecondThreshold) stamp *= 1000;
+  return stamp > 0 && now - stamp >= 90 * TIME_POLICY.dayMs;
+}
+
+function formatBody(text) {
+  return text.split(/\r?\n/u).map((row) => row.trim().startsWith('|')
+    ? `\n  ${row.trim()}\n  ` : row).join(' ').replace(/[ \t]+/gu, ' ').replace(/\n\s*\n/gu, '\n').trimEnd();
+}
+
+export function formatBoundedInjection(items, {
+  compact, maxTokens, plan = {}, active, currentQuestion = '', evidenceGated, sourceFollowups, fallback = false,
+  compressed = false, correctionCue = '', conversationMode, association = false, injectBudgetRatio, recentIds,
+}) {
+  let cueText = '';
+  const cleanedCue = String(correctionCue || '').trim();
+  if (cleanedCue) {
+    const cueLimit = compressed && items.length ? maxTokens * 0.25 : maxTokens;
+    if (estimateTokens(cleanedCue) <= cueLimit) cueText = cleanedCue;
+  }
+  const itemBudget = maxTokens - (cueText ? estimateTokens(cueText + '\n') : 0);
+  const windowOptions = {
+    anchors: plan.contextualTerms?.length
+      ? recallAnchors([plan.currentQuery || plan.query, plan.referenceContext].filter(Boolean).join(' '))
+      : plan.anchors || [],
+    currentTerms: evidenceTerms(plan.currentQuery || plan.query),
+    queryTerms: evidenceTerms(plan.query),
+  };
+  const focusedCue = [...(plan.focusedCue || '').trim()].slice(0, 80).join('');
+  const help = (state) => {
+    if (!active || state === 'S1') return '';
+    if (state === 'S2' && focusedCue) return `${SUPPLEMENT_HINT}\n建议补查词：${focusedCue}`;
+    return (plan.intentScore ?? 0) >= 3 ? SUPPLEMENT_HINT : '';
+  };
+  const marker = fallback ? '<!-- dsh-memory:hot-fallback -->' : '<!-- dsh-memory:auto-recall -->';
+  const question = (plan.intentScore ?? 0) >= 3
+    ? [...String(currentQuestion || '').replace(/\s+/gu, ' ').trim()].slice(0, 125).join('') : '';
+  const reference = question && plan.referenceContext ? `\n【指代上下文】${plan.referenceContext}` : '';
+  const scope = plan.pairedSubjects?.length
+    ? `\n若指代不明确，请分别说明「${plan.pairedSubjects[0]}」与「${plan.pairedSubjects[1]}」的对应细节。` : '';
+  const footer = question ? `${reference}\n【本轮问题】${question}${scope}` : '';
+  const headers = {
+    S1: '【相关记忆 · 已载入完整片段，无需重复调取 dsh_memory_search；若与用户本轮、纠错或热层冲突，以最新为准。】',
+    S2: '【相关记忆线索 · 仅部分节选，可能缺少完整原话或当时背景。】',
+    S3: '【记忆索引】相关的文档或小节，正文未载入。请勿据此推测。',
+    S4: '【记忆检索提示】自动检索未找到可靠片段。无法确认时请如实说明。',
+  };
+  const header = (state) => [
+    fallback ? '【热层降级保底片段】' : '',
+    modeHeader(conversationMode, state, association) || headers[state],
+    help(state),
+    marker,
+  ].filter(Boolean).join('\n');
+  const stateFor = (included) => !included.length ? 'S4'
+    : included.every((item) => item.tier === 'C') ? 'S3'
+      : included.filter((item) => item.tier !== 'C').slice(0, 2)
+        .some((item) => item.tier === 'A' && item.answersCurrentTurn) ? 'S1' : 'S2';
+  const lines = [];
+  const includedItems = [];
+  let usedChars = 0;
+  const charBudget = Math.floor(itemBudget / 0.67);
+  const fitsLine = (line, item) => {
+    const state = stateFor([...includedItems, item]);
+    const candidate = [header(state), ...lines, line].join('\n') + footer;
+    return estimateTokens([candidate, cueText].filter(Boolean).join('\n')) <= maxTokens;
+  };
+  const overhead = Math.max(...Object.keys(headers).map((state) => [...header(state)].length)) + [...footer].length + 1;
+  const { ordered, priority, updated } = correctionOrdering(items, {
+    anchors: plan.anchors || [], currentTerms: windowOptions.currentTerms,
+  }, evidenceGated);
+  const asksForRule = POLICY_QUESTION.test(currentQuestion)
+    || plan.intentSignals?.some((signal) => signal === 'recurrence' || signal === 'persistence');
+  const allowFuzzyTime = allowsRrFastPass(currentQuestion);
+  const nowMsForTime = Date.now();
+  const protectedItems = compressed ? [...new Set([
+    ordered.find(it => it.kind === 'correction'),
+    ordered.find(it => it.tier === 'A' && it.kind !== 'correction'),
+  ].filter(Boolean))] : [];
+  const candidates = [...new Set([...protectedItems, ...ordered])];
+  for (const item of selectInjectionItems(candidates, injectBudgetRatio, recentIds, plan)) {
+    const title = String(item.subject || item.heading || item.source || '记忆').replace(/\s+/gu, ' ').trim();
+    const tag = item.kind === 'correction' ? '纠错' : item.kind || '记忆';
+    const rule = RULE_TITLE.test(title) ? `【规则标题: ${title}】 ` : '';
+    const section = item.routes?.includes('linked_section') && item.source
+      ? `【原文章节: ${item.source.split('/').at(-1)} › ${title}】 ` : '';
+    const label = item.tier === 'C' ? '- [索引] ' : compact ? rule || `[${title}] `
+      : `- [${tag}] ${rule || section || (item.subject ? `${title}：` : '')}`;
+    const status = priority.has(item) ? '【纠错优先 · 冲突时以本条为准】 '
+      : updated.has(item) ? '[留意已被纠错更新] ' : '';
+    const canFuzzy = allowFuzzyTime
+      && item.tier !== 'C'
+      && item.zone !== 'work'
+      && item.kind !== 'hot'
+      && item.kind !== 'correction'
+      && item.source_kind !== 'skill';
+    const fuzzyTime = canFuzzy ? fuzzyOwnerTime(item.said_at, nowMsForTime) : '';
+    const timeTag = fuzzyTime ? `(${fuzzyTime}) ` : '';
+    const prefix = status + label + timeTag;
+    const qualifier = item.tier === 'B' ? '（待确认）' : '';
+    const available = charBudget - overhead - usedChars;
+    const reserve = protectedItems.length === 2 && item === protectedItems[0] ? Math.floor(available / 2) : 0;
+    const remaining = available - reserve - [...(prefix + qualifier)].length - 1 - (compressed ? 16 : 0);
+    if (remaining < 14) continue;
+    const bodyText = rule && asksForRule && !NEEDS_LITERAL.test(currentQuestion)
+      ? item.text.replace(/(?:^|\n)`{3,}[^\r\n]*\r?\n[\s\S]*?\r?\n[ \t]*`{3,}(?=\r?\n|$)/gu, '\n').trim() || title
+      : item.text;
+    const window = item.tier === 'C'
+      ? { text: [...new Set([item.source, item.heading_full || title].filter(Boolean))].join(' › '), excerpt: false }
+      : answerWindow(item, bodyText, {
+        ...windowOptions,
+        maxChars: Math.min(
+          compact ? COMPACT_ITEM_MAX_CHARS : item.parts?.c1 ? 900 : item.tier === 'B' ? 380 : NON_COMPACT_ITEM_MAX_CHARS,
+          remaining - (item.window?.excerpt ? EXCERPT.length : 0),
+        ),
+      }, part => {
+        if (association && (part.excerpt || item.window?.excerpt)) return false;
+        const candidate = prefix + qualifier + formatBody(withProvenance(item, part.text))
+          + (part.excerpt || item.window?.excerpt ? EXCERPT : '');
+        return fitsLine(candidate, item) && fitsLine(candidate, { ...item, answersCurrentTurn: true });
+      });
+    if (!window.text) continue;
+    window.text = withProvenance(item, window.text);
+    const excerpt = window.excerpt || bodyText !== item.text || item.window?.excerpt === true;
+    const body = formatBody(window.text);
+    const links = requestedLinks(window.text, plan.currentQuery || plan.query, sourceFollowups);
+    const link = links.length === 1 ? `链接 ${links[0]}\n  ` : '';
+    let line = `${prefix}${qualifier}${link}${body}${excerpt ? EXCERPT : ''}`;
+    if (link && ([...line].length + usedChars + overhead + 1 > charBudget || !fitsLine(line, item))) {
+      line = `${prefix}${qualifier}${body}${excerpt ? EXCERPT : ''}`;
+    }
+    if ([...line].length + usedChars + overhead + 1 > charBudget) continue;
+    let renderedSibling;
+    if (item.tier !== 'C') {
+      const sibling = siblingEntries(item.sibling_context).find((entry) => (
+        !entry.continuity
+        && windowOptions.currentTerms.some(evidenceMatcher(entry.text || entry.snippet))
+        && !windowOptions.currentTerms.some(evidenceMatcher(window.text))
+      ));
+      if (sibling && !compressed) {
+        const adjacent = sibling.text || sibling.snippet;
+        const neighbor = focusWindow(adjacent, { ...windowOptions, maxChars: SIBLING_MAX_CHARS });
+        const extra = '\n  同节续文：'
+          + withProvenance(sibling, neighbor.text).replace(/\s+/gu, ' ') + (neighbor.excerpt ? EXCERPT : '');
+        if (neighbor.text && fitsLine(line + extra, item) && [...line, ...extra].length + usedChars + overhead + 1 <= charBudget) {
+          line += extra;
+          renderedSibling = { ...sibling, text: neighbor.text };
+        }
+      }
+    }
+    const matches = evidenceMatcher(`${title}\n${window.text}`);
+    const full = evidenceMatcher(`${title}\n${item.text}`);
+    const anchors = windowOptions.anchors.map(normalizeEvidence);
+    const core = [...new Set([...anchors, ...windowOptions.currentTerms])].filter(full);
+    const matchedTopic = windowOptions.queryTerms.filter(matches);
+    const hasTopic = matchedTopic.some((a, i) => matchedTopic.slice(i + 1).some((b) => !a.includes(b) && !b.includes(a)));
+    const answersCurrentTurn = (!excerpt && item.currentSupport !== 'no')
+      || (core.length > 0 && core.every(matches))
+      || (!excerpt && hasTopic)
+      || (excerpt && core.length === 0 && hasTopic && windowOptions.queryTerms.filter(full).every(matches))
+      || (anchors.some(matches) && answersRequestedDetail(window.text, plan.currentQuery || plan.query, sourceFollowups))
+      || (item.rrFastPass === true && allowsRrFastPass(currentQuestion));
+    const retained = { ...item, text: window.text, renderedSibling, excerpt, answersCurrentTurn };
+    if (!fitsLine(line, retained)) continue;
+    lines.push(line);
+    usedChars += [...line].length + 1;
+    includedItems.push(retained);
+  }
+  const needsFacts = /还记得|记不记得|回忆|上次|之前说|帮我查|缺少.{0,5}(?:参数|文件|信息)/u.test(currentQuestion || plan.currentQuery || plan.query)
+    || plan.missingRequired === true;
+  const hintState = includedItems.length || (active && needsFacts && (plan.intentScore ?? 0) >= 3) ? stateFor(includedItems) : null;
+  const renderBlock = () => hintState ? [header(hintState), ...lines].join('\n') + footer : '';
+  const block = renderBlock();
+  const baseText = estimateTokens([block, cueText].filter(Boolean).join('\n')) <= maxTokens ? block : '';
+  let text = [baseText, cueText].filter(Boolean).join('\n');
+  // Spend only spare tokens after evidence and disclosure labels are packed.
+  if (baseText) {
+    const suffix = text.slice(baseText.length);
+    for (const [i, item] of includedItems.entries()) {
+      if (!needsAgeNote(item, nowMsForTime)) continue;
+      const original = lines[i];
+      lines[i] += '（此前记下，若有变动以现在为准）';
+      const candidate = renderBlock() + suffix;
+      if (estimateTokens(candidate) <= maxTokens) text = candidate;
+      else lines[i] = original;
+    }
+  }
+  return {
+    text: guardContextText(text),
+    includedItems: baseText ? includedItems : [],
+    tokens: estimateTokens(text),
+    hintState: baseText && text ? hintState : null,
+  };
+}

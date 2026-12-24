@@ -1,0 +1,8 @@
+{
+  "priv": ["priv", "privateMode", "private_mode"],
+  "noTrace": ["noTrace", "noTraceMode", "no_trace", "no_trace_mode"],
+  "workLocked": ["workLock", "workLocked", "work_lock", "work_locked", "workLockManual", "work_lock_manual", "isWork", "is_work"],
+  "bystanderFrozen": ["bystanderFrozen", "bystander_frozen"],
+  "modeOff": ["modeOff", "mode_off"],
+  "shielded": ["shielded", "veiled", "isVeiled", "is_veiled", "windowVeiled", "window_veiled"]
+}

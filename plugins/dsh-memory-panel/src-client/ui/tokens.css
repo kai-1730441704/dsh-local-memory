@@ -1,0 +1,130 @@
+/* @mem-tokens:begin */
+/* @mem-tokens v1 | Theme tokens for dsh-memory-panel (light & dark schemes).
+   Any element carrying class "dsh-scope" receives these CSS custom properties. */
+.dsh-scope {
+  --dsh-bg: var(--dsw-alias-bg-base, #ffffff);
+  --dsh-surface: var(--dsw-specific-sidebar-fill, #f9fafb);
+  --dsh-surface-2: var(--dsw-alias-bg-base, #ffffff);
+  --dsh-chip: var(--dsw-specific-selector, var(--dsw-alias-bg-module-platform, #f5f6f7));
+  --dsh-hover: var(--dsw-alias-interactive-bg-hover-solid, #f1f3f5);
+  --dsh-line: var(--dsw-alias-border-l2, rgba(15, 17, 21, 0.10));
+  --dsh-line-2: var(--dsw-alias-border-l3, rgba(15, 17, 21, 0.16));
+  --dsh-line-3: var(--dsw-alias-border-l4, rgba(15, 17, 21, 0.24));
+  --dsh-text: var(--dsw-alias-label-primary, #0f1115);
+  --dsh-text-2: var(--dsw-alias-label-secondary, #61666b);
+  --dsh-text-3: var(--dsw-alias-label-tertiary, #81858c);
+  --dsh-accent: #3f6b94;
+  --dsh-accent-fg: #ffffff;
+  --dsh-focus: #3f6b94;
+  --dsh-mist: #8fb3d1;
+  --dsh-mist-ink: #3c6487;
+  --dsh-mist-wash: rgba(143, 179, 209, 0.18);
+  --dsh-amber: #e3b06c;
+  --dsh-amber-ink: #8a5a17;
+  --dsh-amber-wash: rgba(227, 176, 108, 0.20);
+  --dsh-r-1: 6px;
+  --dsh-r-2: 10px;
+  --dsh-r-3: 14px;
+  --dsh-r-pill: 999px;
+  --dsh-fs-1: 11px;
+  --dsh-fs-2: 12px;
+  --dsh-fs-3: 13px;
+  --dsh-fs-4: 15px;
+  --dsh-fs-5: 18px;
+  --dsh-sp-1: 4px;
+  --dsh-sp-2: 8px;
+  --dsh-sp-3: 12px;
+  --dsh-sp-4: 16px;
+  --dsh-dur-1: 120ms;
+  --dsh-dur-2: 180ms;
+  --dsh-dur-3: 280ms;
+  --dsh-ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --dsh-ease-inout: cubic-bezier(0.4, 0, 0.2, 1);
+  --dsh-shadow-1: 0 1px 2px rgba(15, 17, 21, 0.06);
+  --dsh-shadow-2: 0 12px 32px rgba(15, 17, 21, 0.18);
+  --dsh-font: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+.dsh-scope[data-dsh-theme="dark"],
+[data-ds-dark-theme] .dsh-scope:not([data-dsh-theme="light"]),
+[data-ds-theme-source="dark"] .dsh-scope:not([data-dsh-theme="light"]),
+[data-color-scheme="dark"] .dsh-scope:not([data-dsh-theme="light"]) {
+  --dsh-bg: var(--dsw-alias-bg-base, #151517);
+  --dsh-surface: var(--dsw-alias-bg-layer-1, #232324);
+  --dsh-surface-2: var(--dsw-alias-bg-layer-2, #2c2c2e);
+  --dsh-chip: var(--dsw-alias-bg-layer-2, #2c2c2e);
+  --dsh-hover: var(--dsw-alias-bg-layer-3, #353638);
+  --dsh-line: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+  --dsh-line-2: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.16));
+  --dsh-line-3: var(--dsw-alias-border-l4, rgba(255, 255, 255, 0.24));
+  --dsh-text: var(--dsw-alias-label-primary, #f9fafb);
+  --dsh-text-2: var(--dsw-alias-label-secondary, #cfd3d6);
+  --dsh-text-3: var(--dsw-alias-label-tertiary, #adb2b8);
+  --dsh-accent: #44729c;
+  --dsh-accent-fg: #ffffff;
+  --dsh-focus: #9fc2e2;
+  --dsh-mist: #9fc2e2;
+  --dsh-mist-ink: #a9c9e6;
+  --dsh-mist-wash: rgba(159, 194, 226, 0.16);
+  --dsh-amber: #ebc48c;
+  --dsh-amber-ink: #efcb95;
+  --dsh-amber-wash: rgba(235, 196, 140, 0.16);
+  --dsh-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --dsh-shadow-2: 0 12px 32px rgba(0, 0, 0, 0.42);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-ds-theme-source="light"]):not([data-theme="light"]):not([data-color-scheme="light"]) .dsh-scope:not([data-dsh-theme]) {
+    --dsh-bg: var(--dsw-alias-bg-base, #151517);
+    --dsh-surface: var(--dsw-alias-bg-layer-1, #232324);
+    --dsh-surface-2: var(--dsw-alias-bg-layer-2, #2c2c2e);
+    --dsh-chip: var(--dsw-alias-bg-layer-2, #2c2c2e);
+    --dsh-hover: var(--dsw-alias-bg-layer-3, #353638);
+    --dsh-line: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+    --dsh-line-2: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.16));
+    --dsh-line-3: var(--dsw-alias-border-l4, rgba(255, 255, 255, 0.24));
+    --dsh-text: var(--dsw-alias-label-primary, #f9fafb);
+    --dsh-text-2: var(--dsw-alias-label-secondary, #cfd3d6);
+    --dsh-text-3: var(--dsw-alias-label-tertiary, #adb2b8);
+    --dsh-accent: #44729c;
+    --dsh-focus: #9fc2e2;
+    --dsh-mist-ink: #a9c9e6;
+    --dsh-mist-wash: rgba(159, 194, 226, 0.16);
+    --dsh-amber-ink: #efcb95;
+  }
+}
+/* @mem-tokens:end */
+
+dialog.dsh-dialog {
+  max-inline-size: min(92vw, 480px);
+  max-block-size: 92vh;
+  box-sizing: border-box;
+  padding: var(--dsh-sp-4);
+  border: 1px solid var(--dsh-line);
+  border-radius: var(--dsh-r-3);
+  background: var(--dsh-bg);
+  color: var(--dsh-text);
+  box-shadow: var(--dsh-shadow-2);
+  font-family: var(--dsh-font);
+}
+
+dialog.dsh-dialog::backdrop { background-color: rgba(10, 12, 16, 0.62); }
+dialog.dsh-dialog[data-dsh-theme="dark"]::backdrop,
+:is([data-ds-dark-theme], [data-ds-theme-source="dark"], [data-color-scheme="dark"], [data-dsh-theme="dark"])
+  dialog.dsh-dialog:not([data-dsh-theme="light"])::backdrop {
+  background-color: rgba(0, 0, 0, 0.76);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-ds-theme-source="light"]):not([data-theme="light"]):not([data-color-scheme="light"])
+    dialog.dsh-dialog:not([data-dsh-theme])::backdrop {
+    background-color: rgba(0, 0, 0, 0.76);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsh-scope, .dsh-scope *, .dsh-scope *::before, .dsh-scope *::after,
+  dialog.dsh-dialog::backdrop,
+  .mem-root *, .mem-root *::before, .mem-root *::after {
+    animation: none !important;
+    transition-property: opacity !important;
+    transition-duration: 80ms !important;
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "dsh-auto-recall",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "lib/**",
+    "conversation.js",
+    "evidence.js",
+    "intent-lexicon.js",
+    "window.js",
+    "cordis.patch.yml"
+  ],
+  "description": "Budget-bounded pre-step memory auto-recall and active memory search plugin for DSH",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+# Databases, vectors, and runtime logs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+*.npz
+*.npy
+*.jsonl
+*.log
+*.lock
+
+# Local models and binary weights
+models/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.onnx
+
+# Credentials and local env
+.env
+.env.*
+!.env.example
+keys/
+
+# Python & Node artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+dist/
+*.js.map
+
+# Temporary / OS files
+.tmp/
+tmp/
+.DS_Store
+Thumbs.db

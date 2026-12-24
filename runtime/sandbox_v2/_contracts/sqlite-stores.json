@@ -1,0 +1,7 @@
+{
+  "memory_v2": {
+    "applicationId": 1146309888,
+    "hex": "0x44534D00",
+    "note": "Preserve meta.schema_version = '5' independently of PRAGMA user_version."
+  }
+}

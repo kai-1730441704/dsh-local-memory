@@ -1,0 +1,20 @@
+{
+  "name": "dsh-local-memory",
+  "version": "0.1.0",
+  "description": "Local-first governed long-term memory plugin suite for DeepSeek Harness (DSH): dual-0.6B local embedding/reranking, C1 retrieval, permanent erasure, and hot-layer diff governance.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:panel": "node scripts/build-panel.mjs",
+    "test:js": "node --test tests/js/*.test.mjs",
+    "test:py": "python -m pytest tests/py",
+    "audit:privacy": "node scripts/audit-privacy.mjs",
+    "bench": "python benchmarks/run_benchmarks.py --fts-only --output benchmarks/results.fts.json"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

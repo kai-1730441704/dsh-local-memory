@@ -1,0 +1,7 @@
+{
+  "panel": "Memory",
+  "meta": {
+    "title": "Memory Panel",
+    "description": "Native in-host memory panel (RPC /dsh-mem): memory search, editing, permanent forget, cold archive reactivation, injection traces, hot-layer patch approval, contested quarantine, and governance oplog with one-tap private lock."
+  }
+}
