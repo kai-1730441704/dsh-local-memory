@@ -1,10 +1,23 @@
 // Layer 2. Score and order candidates only after the Layer 1 vetoes.
 import { zoneRejectionReason } from './lib/auth-gate.js';
 export { allowsZoneEvidence, policyBlocksZone, suppressWorkRecall } from './lib/auth-gate.js';
+import { ENGLISH_STOP } from './lib/conversation-rules.js';
 import { topicWords } from './conversation.js';
 
 const HAN = /\p{Script=Han}/u;
 const ASCII_TERMS = /[a-z0-9]+(?:[._-][a-z0-9]+)*/g;
+const ASCII_ENTITY_STOP = new Set([
+  ...ENGLISH_STOP,
+  'an', 'am', 'and', 'any', 'are', 'as', 'at', 'be', 'been', 'being', 'both', 'but', 'by',
+  'can', 'did', 'do', 'does', 'doing', 'done', 'down', 'during', 'each', 'else', 'for', 'from',
+  'had', 'has', 'have', 'having', 'he', 'her', 'here', 'hers', 'him', 'his', 'how', 'if', 'in',
+  'into', 'is', 'it', 'its', 'just', 'me', 'might', 'more', 'most', 'must', 'my', 'no', 'nor',
+  'not', 'now', 'of', 'off', 'ok', 'okay', 'on', 'once', 'only', 'or', 'our', 'out', 'over',
+  'own', 'same', 'shall', 'she', 'so', 'some', 'such', 'than', 'that', 'the', 'their', 'them',
+  'then', 'they', 'this', 'through', 'to', 'too', 'up', 'us', 'very', 'was', 'we', 'were',
+  'what', 'when', 'where', 'who', 'whom', 'whose', 'why', 'will', 'with', 'without', 'yes',
+  'you', 'your', 'hi', 'hey', 'vs',
+]);
 const EXACT_IDENTIFIER = /[._-]|\d/;
 export const GENERIC_TITLE_TERMS = new Set(['消息', '规则', '记录', '要求', '属性', '格式', '问题', '错误', '设置', '配置']);
 const LEGACY_SOURCE_QUESTION = /链接|网址|出处|来源|地址|(?:哪儿|哪里|在哪|哪个|哪一).{0,10}(?:找|看|下|站|文件)|(?:where|which)\b.{0,24}\b(?:find|download|site|file)|\b(?:url|link|source)\b/iu;
@@ -114,14 +127,35 @@ function independent(hits) {
   )));
 }
 
+export function hasUnmatchedAsciiEntity(query, text, heading = '') {
+  const tokens = String(query || '').normalize('NFKC').match(/[a-z0-9][a-z0-9._-]{1,}/giu);
+  if (!tokens) return false;
+  const haystack = literalText(`${heading || ''} ${text || ''}`);
+  for (const raw of tokens) {
+    const tok = normalizeEvidence(raw).replace(/[._-]+$/u, '');
+    if (tok.length < 2 || ASCII_ENTITY_STOP.has(tok)) continue;
+    if (!bounded(haystack, tok)) return true;
+  }
+  return false;
+}
+
 // Cross-language corroboration must occur in the body, independent of rank or source.
-export function corroborates(text, query, parts = {}) {
+export function corroborates(text, query, parts = {}, heading = '') {
+  const p = parts || {};
   const matches = evidenceMatcher(text);
-  const bilingual = [['画布','canvas'],['像素','pixels?'],['面试','interview'],['加班','overtime'],
-    ['数据库','database'],['配置','configuration'],['渲染','rendering'],['记忆','memory']];
-  return evidenceTerms(query).some(t => !GENERIC_TITLE_TERMS.has(t) && matches(t))
-    || bilingual.some(([word, en]) => query.includes(word) && new RegExp('\\b'+en+'\\b','i').test(text))
-    || (parts.rr >= 0.72 && parts.cos >= 0.68);
+  if (evidenceTerms(query).some(t => !GENERIC_TITLE_TERMS.has(t) && matches(t))) return true;
+  if (p.rr >= 0.72 && p.cos >= 0.68) return true;
+  const crossLang = p.cross_lingual ?? (HAN.test(String(query || '')) && !HAN.test(String(text || '')));
+  if (!crossLang) return false;
+  const leafHeading = String(heading || '').split(/\s+>\s+/u).at(-1).trim();
+  const cos = p.cos ?? 0;
+  return !hasUnmatchedAsciiEntity(query, text, heading)
+    && !p.digit_conflict
+    && !OVERVIEW_HEADING.test(leafHeading)
+    && (p.raw_cos == null || (cos - p.raw_cos) <= 0.12 + 1e-9)
+    && p.rr >= 0.85
+    && cos >= 0.60
+    && (p.raw_cos == null || p.raw_cos >= 0.60);
 }
 
 // A shared task verb is not evidence about a newly supplied subject. In a
@@ -206,7 +240,12 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
       rejectedReasons.literal_mismatch = (rejectedReasons.literal_mismatch || 0) + 1;
       continue;
     }
-    if ((options.selfInitiated || options.autonomous) && !corroborates(text,currentQuery,item.parts)) {
+    if (!options.activeLookup && item.parts?.actor_mismatch === true) {
+      rejectedReasons.actor_mismatch = (rejectedReasons.actor_mismatch || 0) + 1;
+      continue;
+    }
+    const fullHeading = item.heading_full || item.heading || item.subject || '';
+    if ((options.selfInitiated || options.autonomous) && !corroborates(text, currentQuery, item.parts, fullHeading)) {
       rejectedReasons.unsupported = (rejectedReasons.unsupported || 0) + 1;
       continue;
     }
@@ -237,11 +276,9 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
       && answersRequestedDetail(text, currentQuery);
     const correction = item.kind === 'correction' && rank <= 3 && ((supports && multiple) || (strong && grounded));
     const hasVector = Number.isFinite(cos) && cos > 0;
-    const bilingualEvidence = intent >= 3 && !casual && currentSupport === 'unknown' && crossLanguage
-      && rank <= 2 && cos >= 0.56;
     const rr = item.parts?.rr ?? 0;
     const pool = item.parts?.rr_evidence;
-    const heading = String(item.heading_full || item.heading || item.subject || '').split(/\s+>\s+/u).at(-1).trim();
+    const heading = String(fullHeading).split(/\s+>\s+/u).at(-1).trim();
     // NFKC can glue circled list numbers to a numeric identifier.
     if (subject && pool && item.parts?.c1 && !bounded(boundaryText,subject)
         && !evidenceTerms(subject).some(t => !GENERIC_TITLE_TERMS.has(t) && t.length >= 3 && matches(t))) {
@@ -258,14 +295,21 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
     const topic = explicitTopic || pairSupport || (pool && structuredSupport(text,item.heading_full || '',currentQuery,rank,item.parts))
       || current.some(t => !GENERIC_TITLE_TERMS.has(t) && (matches(t) || titleMatches(t)))
       || strong || (multiple && supports) || (titled && lexical);
-    const corroborated = corroborates(text,currentQuery,item.parts) || (lexical && cos >= .55 && hits.length > 0);
+    const corroborated = corroborates(text, currentQuery, item.parts, fullHeading)
+      || (lexical && cos >= .55 && hits.length > 0);
     const legacyLookup = !pool && options.activeLookup && rank <= 2 && rr >= .65
       && allowsRrFastPass(currentQuery) && corroborated;
+    const rrMarginPass = rr - pool?.best_other_source >= .12 - Number.EPSILON
+      || (Number.isFinite(pool?.margin_over_other_source)
+        && pool.margin_over_other_source >= 1.2
+        && !hasUnmatchedAsciiEntity(currentQuery, text, fullHeading)
+        && !item.parts?.digit_conflict);
     const rrFastPass = !indexOnly && !item.homonym_only && (legacyLookup || !!pool && (
-      (rr >= .65 && topic) || (rr >= .78 && rr - pool.best_other_source >= .12 - Number.EPSILON
+      (rr >= .65 && topic) || (rr >= .78 && rrMarginPass
       && !pool.has_pending_correction && corroborated && !OVERVIEW_HEADING.test(heading))));
     const degraded = ['L2','L3'].includes(item.parts?.level);
     const verifiedLiteral = item.parts?.c1 && item.parts.literal === true && rr >= .13
+      && (pool?.margin == null || pool.margin >= -2.0)
       && item.fts_rank>=1 && item.fts_rank<=3 && literalInBody(query,text);
     let tier;
     if (pool) {
@@ -303,7 +347,6 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
       && ((rank <= 2 && cos >= 0.50 && (lexical || focused || multiple))
         || (rank <= 4 && cos >= 0.55 && (item.parts?.title ?? 0) >= 2 && item.routes?.includes('title'))
         || (currentSupport === 'unknown' && hits.length > 0 && cos >= 0.54 && rank <= 6)
-        || bilingualEvidence
         || (rank <= 2 && grounded && multiple && !hasVector))) {
       tier = 'B';
       bCount += 1;

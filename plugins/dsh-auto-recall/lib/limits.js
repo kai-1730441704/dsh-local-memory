@@ -7,7 +7,7 @@ export const ACTIVE_TIMEOUT_MS = 2000;
 export const ACTIVE_MAX_QUERIES = 2;
 export const ACTIVE_QUERY_CHARS = 240;
 export const ACTIVE_FILTER_CHARS = 240;
-export const ACTIVE_RESULT_LIMIT = 3;
+export const ACTIVE_RESULT_LIMIT = 5;
 export const QQ_MAX_TOKENS = 500;
 export const FULL_MAX_TOKENS = 1200;
 export const NON_COMPACT_ITEM_MAX_CHARS = 480;
@@ -47,3 +47,6 @@ export const HOT_PRIVATE_TAG_PATTERNS = [
   /<!--\s*private\s*-->/i,
 ];
 export const ACTIVE_RENDER_MAX_UTF8_BYTES = 1360;
+export const ACTIVE_RENDER_MAX_TOKENS = 480;
+export const ACTIVE_MULTI_MAX_UTF8_BYTES = 2048;
+export const ACTIVE_MULTI_MAX_TOKENS = 680;

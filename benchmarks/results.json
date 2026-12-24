@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-24T16:25:58Z",
+  "timestamp_utc": "2026-12-24T18:42:41Z",
   "hardware": {
     "os": "Windows 11",
     "machine": "AMD64",
@@ -27,67 +27,67 @@
       "max_length": 384,
       "timed_runs": 30,
       "vanilla_transformers": {
-        "p50_ms": 48.36,
-        "p95_ms": 58.33,
+        "p50_ms": 49.8,
+        "p95_ms": 59.79,
         "peak_allocated_mib": 1502.9
       },
       "pruned_head_packed_sdpa": {
-        "p50_ms": 40.69,
-        "p95_ms": 45.66,
+        "p50_ms": 37.34,
+        "p95_ms": 38.6,
         "peak_allocated_mib": 1175.2
       },
-      "speedup_p50": 1.19,
+      "speedup_p50": 1.33,
       "vram_saved_mib": 327.7,
       "max_margin_abs_diff": 0.25
     },
     "vram_nvml_mib": {
-      "idle_free_mib": 10999.8,
-      "after_embed_free_mib": 10025.1,
-      "after_dual_0.6b_free_mib": 8519.8,
-      "embed_delta_mib": 974.7,
-      "rerank_delta_mib": 1505.3,
-      "dual_total_delta_mib": 2480.0,
-      "embed_startup_ms": 5861.0,
-      "rerank_startup_ms": 23395.3
+      "idle_free_mib": 10850.2,
+      "after_embed_free_mib": 9932.0,
+      "after_dual_0.6b_free_mib": 8404.4,
+      "embed_delta_mib": 918.2,
+      "rerank_delta_mib": 1527.6,
+      "dual_total_delta_mib": 2445.8,
+      "embed_startup_ms": 2205.4,
+      "rerank_startup_ms": 7483.9
     },
     "scale_latency": {
       "1000_memories": {
         "L3_fts": {
-          "p50_ms": 14.9,
-          "p95_ms": 16.32,
-          "p99_ms": 17.4,
+          "p50_ms": 18.07,
+          "p95_ms": 18.64,
+          "p99_ms": 18.8,
           "samples": 30
         },
         "L2_embed": {
-          "p50_ms": 22.12,
-          "p95_ms": 24.25,
-          "p99_ms": 27.22,
+          "p50_ms": 26.5,
+          "p95_ms": 28.64,
+          "p99_ms": 30.35,
           "samples": 30
         },
         "L0_dual_0.6b_c1": {
-          "p50_ms": 60.05,
-          "p95_ms": 62.53,
-          "p99_ms": 63.81,
+          "p50_ms": 67.27,
+          "p95_ms": 76.28,
+          "p99_ms": 77.32,
           "samples": 30
         }
       },
       "5000_memories": {
         "L3_fts": {
-          "p50_ms": 15.86,
-          "p95_ms": 16.62,
-          "p99_ms": 16.65,
+          "p50_ms": 19.39,
+          "p95_ms": 20.14,
+          "p99_ms": 20.58,
           "samples": 30
         },
         "L2_embed": {
-          "p50_ms": 24.18,
-          "p95_ms": 25.7,
-          "p99_ms": 25.98,
+          "p50_ms": 30.17,
+          "p95_ms": 33.97,
+          "p99_ms": 34.93,
           "samples": 30
         },
         "L0_dual_0.6b_c1": {
-          "p50_ms": 61.41,
-          "p95_ms": 62.87,
-          "p99_ms": 74.54,
+          "p50_ms": 71.92,
+          "p95_ms": 80.12,
+          "p99_ms": 86.2,
           "samples": 30
         }
       }
@@ -102,8 +102,8 @@
       "mrr": 0.6414,
       "ndcg_at_5": 0.66,
       "forbidden_resurrections": 0,
-      "latency_p50_ms": 64.67,
-      "latency_p95_ms": 89.53,
+      "latency_p50_ms": 65.08,
+      "latency_p95_ms": 89.31,
       "by_category": {
         "cross_lingual": {
           "n": 12,
@@ -151,8 +151,8 @@
       "mrr": 0.8,
       "ndcg_at_5": 0.8044,
       "forbidden_resurrections": 0,
-      "latency_p50_ms": 27.93,
-      "latency_p95_ms": 29.85,
+      "latency_p50_ms": 35.51,
+      "latency_p95_ms": 39.8,
       "by_category": {
         "cross_lingual": {
           "n": 12,
@@ -200,8 +200,8 @@
       "mrr": 1.0,
       "ndcg_at_5": 1.0,
       "forbidden_resurrections": 0,
-      "latency_p50_ms": 131.56,
-      "latency_p95_ms": 153.38,
+      "latency_p50_ms": 124.59,
+      "latency_p95_ms": 151.17,
       "by_category": {
         "cross_lingual": {
           "n": 12,
@@ -248,8 +248,8 @@
       "false_positives": 57,
       "false_positive_rate": 0.95,
       "avg_items_returned": 4.533,
-      "latency_p50_ms": 57.04,
-      "latency_p95_ms": 97.82,
+      "latency_p50_ms": 57.78,
+      "latency_p95_ms": 101.61,
       "by_category": {
         "casual_chitchat": {
           "total": 15,
@@ -337,8 +337,8 @@
       "false_positives": 15,
       "false_positive_rate": 0.25,
       "avg_items_returned": 0.383,
-      "latency_p50_ms": 26.97,
-      "latency_p95_ms": 30.13,
+      "latency_p50_ms": 30.62,
+      "latency_p95_ms": 33.82,
       "by_category": {
         "casual_chitchat": {
           "total": 15,
@@ -381,11 +381,11 @@
     },
     "L0_dual_0.6b_c1_backend": {
       "queries": 60,
-      "false_positives": 11,
-      "false_positive_rate": 0.1833,
-      "avg_items_returned": 0.35,
-      "latency_p50_ms": 83.64,
-      "latency_p95_ms": 97.04,
+      "false_positives": 10,
+      "false_positive_rate": 0.1667,
+      "avg_items_returned": 0.283,
+      "latency_p50_ms": 79.21,
+      "latency_p95_ms": 106.66,
       "by_category": {
         "casual_chitchat": {
           "total": 15,
@@ -394,8 +394,8 @@
         },
         "lexical_overlap_trap": {
           "total": 20,
-          "false_positives": 4,
-          "false_positive_rate": 0.2
+          "false_positives": 3,
+          "false_positive_rate": 0.15
         },
         "entity_mismatch": {
           "total": 15,
@@ -414,7 +414,6 @@
         "N18",
         "N25",
         "N27",
-        "N32",
         "N37",
         "N53",
         "N55",
@@ -427,10 +426,10 @@
         "total": 60,
         "planner_passed": 60,
         "planner_gated": 0,
-        "admitted_count": 58,
-        "admitted_rate": 0.9667,
-        "recall_at_1": 0.95,
-        "recall_at_3": 0.9667,
+        "admitted_count": 60,
+        "admitted_rate": 1,
+        "recall_at_1": 0.9833,
+        "recall_at_3": 1,
         "by_category": {
           "cross_lingual": {
             "n": 12,
@@ -446,9 +445,9 @@
           },
           "hard_distractor": {
             "n": 12,
-            "admitted_rate": 0.8333,
-            "recall_at_1": 0.8333,
-            "recall_at_3": 0.8333
+            "admitted_rate": 1,
+            "recall_at_1": 1,
+            "recall_at_3": 1
           },
           "long_note_needle": {
             "n": 6,
@@ -469,45 +468,16 @@
             "recall_at_3": 1
           }
         },
-        "missed_count": 2,
-        "missed": [
-          {
-            "id": "P35",
-            "category": "hard_distractor",
-            "gated_by_planner": false,
-            "planner_gate": null,
-            "backend_ext_ids": [
-              "M53",
-              "M54"
-            ],
-            "admitted_ext_ids": [],
-            "rejected_reasons": {
-              "insufficient_corroboration": 2
-            }
-          },
-          {
-            "id": "P36",
-            "category": "hard_distractor",
-            "gated_by_planner": false,
-            "planner_gate": null,
-            "backend_ext_ids": [
-              "M54",
-              "M53"
-            ],
-            "admitted_ext_ids": [],
-            "rejected_reasons": {
-              "insufficient_corroboration": 2
-            }
-          }
-        ]
+        "missed_count": 0,
+        "missed": []
       },
       "negative": {
         "total": 60,
         "planner_gated": 21,
-        "backend_empty": 33,
-        "evidence_rejected": 3,
-        "false_positives": 3,
-        "false_positive_rate": 0.05,
+        "backend_empty": 34,
+        "evidence_rejected": 4,
+        "false_positives": 1,
+        "false_positive_rate": 0.0167,
         "by_category": {
           "casual_chitchat": {
             "total": 15,
@@ -518,8 +488,8 @@
           "lexical_overlap_trap": {
             "total": 20,
             "planner_gated": 0,
-            "false_positives": 3,
-            "false_positive_rate": 0.15
+            "false_positives": 1,
+            "false_positive_rate": 0.05
           },
           "entity_mismatch": {
             "total": 15,
@@ -535,9 +505,7 @@
           }
         },
         "admitted_ids": [
-          "N18",
-          "N25",
-          "N27"
+          "N18"
         ],
         "admitted_details": [
           {
@@ -549,39 +517,9 @@
                 "ext_id": "M086",
                 "mem_id": 86,
                 "tier": "A",
-                "rr": 0.4317,
-                "cos": 0.5343,
+                "rr": 0.3601,
+                "cos": 0.5196,
                 "subject": "SQLite Explain Query Plan"
-              }
-            ]
-          },
-          {
-            "id": "N25",
-            "category": "lexical_overlap_trap",
-            "intent_score": 2,
-            "admitted_items": [
-              {
-                "ext_id": "M171",
-                "mem_id": 171,
-                "tier": "B",
-                "rr": 0.5312,
-                "cos": 0.5298,
-                "subject": "TLS 1.3 Early Data"
-              }
-            ]
-          },
-          {
-            "id": "N27",
-            "category": "lexical_overlap_trap",
-            "intent_score": 2,
-            "admitted_items": [
-              {
-                "ext_id": "M48",
-                "mem_id": 48,
-                "tier": "A",
-                "rr": 0.1611,
-                "cos": 0.5139,
-                "subject": "Active Remote Access WireGuard"
               }
             ]
           }

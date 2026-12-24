@@ -90,7 +90,13 @@ def handle_recall_prewarm(self, params):
 
     key = retrieval.prewarm_key(self._conn, query, profile)
     deadline = time.monotonic() + 2.0
-    capture = {"query_embedding": None, "rerank_scores": {}, "revision": revision}
+    capture = {
+        "query_embedding": None,
+        "rerank_scores": {},
+        "rerank_margins": {},
+        "rerank_temp": None,
+        "revision": revision,
+    }
     try:
         with inference(self, session):
             embedder = self._embedder
@@ -352,7 +358,7 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
         match = retrieval.literal_hit if profile == "v2_safe" else retrieval.c1.literal_hit
         cold_matches = [c for c in cold_matches if match(query, (c.get("subject") or "") + " " + (c.get("text") or ""))]
     if purpose == "active":
-        items, cold_matches = items[:3], cold_matches[:3]
+        items, cold_matches = items[:5], cold_matches[:3]
     binding = {}
     session_auth = self.queue._policy(self._conn, session).get("authVersion") if session else None
     auth_version = params.get("authVersion")

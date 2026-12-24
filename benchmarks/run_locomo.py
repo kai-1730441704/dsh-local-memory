@@ -219,10 +219,11 @@ def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedd
 
                     ts = iso_time(now - (10000 - turn_counter))
                     source = f"locomo/conv_{conv_idx:02d}/s{sess_idx:02d}/{dia_id}"
+                    meta_json = json.dumps({"actor": speaker, "actor_src": "turn_speaker"}, ensure_ascii=False)
                     mid = conn.execute(
                         "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
-                        "created_at,updated_at,status,content_hash,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
-                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,'L1_active','daily','[]','user','L_long',?)",
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,?,'L1_active','daily','[]','user','L_long',?)",
                         (
                             turn_counter,
                             "episode",
@@ -234,6 +235,7 @@ def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedd
                             ts,
                             ts,
                             core_text.sha1_text(body),
+                            meta_json,
                             ts,
                         ),
                     ).lastrowid
@@ -275,7 +277,7 @@ def _summarize_mode(acc: dict) -> dict:
     by_cat = {}
     for cat_id in ANSWERABLE_CATEGORIES:
         cat_name = CATEGORY_NAMES[cat_id]
-        b = acc["by_category"].get(cat_name, {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "mrr": []})
+        b = acc["by_category"].get(cat_name, {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "ev_r5": [], "mrr": []})
         n = len(b["hit1"])
         by_cat[cat_name] = {
             "n": n,
@@ -283,6 +285,7 @@ def _summarize_mode(acc: dict) -> dict:
             "recall_at_3": round(statistics.mean(b["hit3"]), 4) if n else 0.0,
             "recall_at_6": round(statistics.mean(b["hit6"]), 4) if n else 0.0,
             "evidence_recall_at_3": round(statistics.mean(b["ev_r3"]), 4) if n else 0.0,
+            "evidence_recall_at_5": round(statistics.mean(b["ev_r5"]), 4) if n else 0.0,
             "mrr": round(statistics.mean(b["mrr"]), 4) if n else 0.0,
         }
 
@@ -293,6 +296,7 @@ def _summarize_mode(acc: dict) -> dict:
         "recall_at_3": round(statistics.mean(acc["hit3"]), 4) if total_n else 0.0,
         "recall_at_6": round(statistics.mean(acc["hit6"]), 4) if total_n else 0.0,
         "evidence_recall_at_3": round(statistics.mean(acc["ev_r3"]), 4) if total_n else 0.0,
+        "evidence_recall_at_5": round(statistics.mean(acc["ev_r5"]), 4) if total_n else 0.0,
         "mrr": round(statistics.mean(acc["mrr"]), 4) if total_n else 0.0,
         "latency_p50_ms": _percentile(acc["latencies"], 0.50),
         "latency_p95_ms": _percentile(acc["latencies"], 0.95),
@@ -376,7 +380,7 @@ def main() -> None:
             )
 
         accumulators = {
-            name: {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "mrr": [], "latencies": [], "by_category": {}}
+            name: {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "ev_r5": [], "mrr": [], "latencies": [], "by_category": {}}
             for name, _ in modes
         }
         adv_accumulators = {
@@ -461,6 +465,7 @@ def main() -> None:
                             hit3 = int(any(d in ev_ids for d in ranked[:3]))
                             hit6 = int(any(d in ev_ids for d in ranked[:6]))
                             ev_r3 = len(ev_ids & set(ranked[:3])) / len(ev_ids)
+                            ev_r5 = len(ev_ids & set(ranked[:5])) / len(ev_ids)
                             rr = 0.0
                             for rank, dia_id in enumerate(ranked, 1):
                                 if dia_id in ev_ids:
@@ -471,16 +476,18 @@ def main() -> None:
                             acc["hit3"].append(hit3)
                             acc["hit6"].append(hit6)
                             acc["ev_r3"].append(ev_r3)
+                            acc["ev_r5"].append(ev_r5)
                             acc["mrr"].append(rr)
 
                             cat_name = CATEGORY_NAMES[cat_id]
                             bucket = acc["by_category"].setdefault(
-                                cat_name, {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "mrr": []}
+                                cat_name, {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "ev_r5": [], "mrr": []}
                             )
                             bucket["hit1"].append(hit1)
                             bucket["hit3"].append(hit3)
                             bucket["hit6"].append(hit6)
                             bucket["ev_r3"].append(ev_r3)
+                            bucket["ev_r5"].append(ev_r5)
                             bucket["mrr"].append(rr)
 
                         # Category 5 (Adversarial, unanswerable) evaluated separately under purpose="auto".
@@ -545,10 +552,11 @@ def main() -> None:
             "metric_definitions": {
                 "recall_at_1": "Fraction of QA items where at least one gold evidence dia_id appears at rank 1 (Hit@1).",
                 "recall_at_3": "Fraction of QA items where at least one gold evidence dia_id appears in top 3 (Hit@3).",
-                "recall_at_6": "Fraction of QA items where at least one gold evidence dia_id appears in top 6 (Hit@6; equals Recall@3 for L0 because c1_live enforces min(3, top_k)).",
+                "recall_at_6": "Fraction of QA items where at least one gold evidence dia_id appears in top 6 (Hit@6; c1_live caps auto at 3 items and active at 3 items, expanding up to 5 on multi-hop signals — see evidence_recall_at_5).",
                 "evidence_recall_at_3": "Mean fraction of all gold evidence dia_ids recovered in top 3 (important for Multi-Hop QA with multiple evidence turns).",
+                "evidence_recall_at_5": "Mean fraction of all gold evidence dia_ids recovered in top 5 (captures active multi-hop dynamic ceiling up to 5 slots).",
                 "mrr": "Mean Reciprocal Rank of the highest-ranked gold evidence dia_id.",
-                "c1_top_k_cap": 3,
+                "c1_top_k_cap": {"auto": 3, "active_default": 3, "active_multihop": 5},
                 "credential_guard_note": "Turns matching security.contains_credential() (e.g., false-positive 'basic <8+chars>' regex matches) are kept unedited and excluded by the real runtime guard, never sanitized.",
                 "category_5_note": "LoCoMo Category 5 (Adversarial) questions are unanswerable premise-swapped queries; evaluated separately under purpose='auto' to measure backend abstention vs distractor-turn retrieval.",
             },

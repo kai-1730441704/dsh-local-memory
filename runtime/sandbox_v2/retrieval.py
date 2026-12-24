@@ -10,12 +10,15 @@ import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import unicodedata
 
 import numpy as np
+from quantities import quantities as extract_quantities
 
 from .model_supervisor import BACKEND
-from . import retrieval_index as shadow, c1
+from . import database_core, retrieval_index as shadow, c1
 from .dynamics_engine import retention_strength
 from .core import db as core_db, security, text as core_text
 from .privacy_guard import epoch, forgotten
@@ -23,6 +26,47 @@ from .policy import excluded, private_text
 from .sandbox_guard import allowed_path, cache_dir, check_connection
 
 MIN_RETURNED = 1
+_UNSET = object()
+_NON_ACTOR_LABELS = frozenset({
+    "note", "notes", "tip", "tips", "warning", "error", "info", "todo", "fixme", "bug",
+    "source", "subject", "topic", "title", "summary", "result", "status", "reason",
+    "rule", "rules", "fact", "memory", "context", "query", "document", "instruct",
+    "question", "answer", "example", "step", "hint", "action", "update", "photo",
+    "image", "file", "path", "link", "url", "http", "https", "command", "config",
+    "input", "output", "project", "system", "user", "assistant", "admin", "bot",
+    "mode", "zone", "kind", "tier", "privacy", "normal", "private", "work", "daily",
+    "global", "local", "default", "hot", "cold", "auto", "manual", "seed", "none",
+    "editor", "build", "legacy", "ci", "check", "workspace", "python", "redis", "sqlite",
+    "postgres", "postgresql", "docker", "linux", "windows", "macos",
+    "important", "remember", "preferred", "favorite", "meeting", "weekly", "overview",
+    "decision", "decisions", "nginx", "frontend", "backend", "database", "architecture",
+    "deployment", "security", "performance",
+    "注意", "备注", "提示", "规则", "偏好", "事实", "纠正", "边界", "摘要", "总结",
+    "问题", "回答", "项目", "系统", "用户", "助手", "状态", "记录", "日志", "日程",
+    "提醒", "待办", "关键词", "来源", "标题", "正文", "时间", "地点", "背景", "原因",
+    "结论", "结果", "建议", "计划", "目标", "测试", "配置", "环境", "文档", "参考",
+})
+_FORBIDDEN_SPEAKER_VALUES = frozenset({"private", "normal", "work", "daily", "global"})
+_WRITE_ACTOR_MAP = {
+    "user": "user",
+    "agent_auto": "auto",
+    "hot_sync": "hot",
+    "seed": "seed",
+}
+_BODY_ACTOR_EN = re.compile(
+    r"^(?:\[[^\]]{1,24}\]\s*)?(?:\([^)]{1,48}\)\s*)?"
+    r"([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)\s*:\s+\S"
+)
+_BODY_ACTOR_ZH = re.compile(
+    r"^(?:\[[^\]]{1,24}\]\s*)?(?:\([^)]{1,48}\)\s*)?"
+    r"((?:小|老|阿)[\u4e00-\u9fff]{1,2})\s*[：:]\s*\S"
+)
+_HEAD_ACTOR_EN = re.compile(
+    r"^([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)\s*(?:\([^)]*(?:\d{4}|am|pm)[^)]*\)|\[D\d+:\d+\])"
+)
+_ASCII_VER_RE = re.compile(r"(?<!\d)\d+(?:\.\d+){2,}(?!\d)")
+_ASCII_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_ASCII_TRAILING_ZERO_VER_RE = re.compile(r"(?<!\d)\d+\.\d*0(?!\d)")
 
 
 def evidence_allowed(item, *, query="", active_lookup=False, allow_private=False,
@@ -37,6 +81,8 @@ def evidence_allowed(item, *, query="", active_lookup=False, allow_private=False
 
 CHUNK_SELECT = """
 SELECT COALESCE(m.kind,c.kind) AS kind, c.*, m.kind AS mem_kind, m.zone AS mem_zone, m.subject AS mem_subject, m.importance, m.use_count,
+       m.observed_at AS mem_observed_at, m.created_at AS mem_created_at,
+       CASE WHEN json_valid(m.meta) THEN json_extract(m.meta, '$.actor') END AS mem_actor,
        d.half_life_days, d.last_reinforced_at, d.expires_at, m.source_kind AS memory_source_kind,
        CASE WHEN m.privacy='private' THEN 'private' ELSE c.privacy END AS effective_privacy
 FROM chunks c
@@ -55,6 +101,142 @@ _PREWARM_LOCK = threading.Lock()
 _PREWARM_REVISION = 0
 _PREWARM_TIMER = None
 _PREWARM_RANK_WIDTH = None
+_PREWARM_RANK_MODE = None
+
+
+def _parse_timestamp(value):
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            num = float(s)
+            return num if math.isfinite(num) else None
+        except ValueError:
+            pass
+        try:
+            ts = float(database_core.timestamp(s))
+            return ts if math.isfinite(ts) else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return None
+
+
+def _first_timestamp(*values):
+    for val in values:
+        ts = _parse_timestamp(val)
+        if ts is not None:
+            return ts
+    return None
+
+
+def _valid_actor_label(value):
+    if not isinstance(value, str):
+        return None
+    clean = value.strip()[:40]
+    if not clean or security.contains_credential(clean):
+        return None
+    low = clean.casefold()
+    first = low.split()[0]
+    if (
+        low in _NON_ACTOR_LABELS
+        or first in _NON_ACTOR_LABELS
+        or low in c1._EN_ACTOR_STOP
+        or first in c1._EN_ACTOR_STOP
+        or clean in c1._ZH_ACTOR_STOP
+    ):
+        return None
+    return clean
+
+
+def _extract_actor(row):
+    mem_actor = row["mem_actor"] if "mem_actor" in row.keys() else None
+    if isinstance(mem_actor, str) and mem_actor.strip():
+        return mem_actor.strip()[:40]
+    raw = (row["text"] or "").strip()
+    m = _BODY_ACTOR_EN.match(raw)
+    if m:
+        found = _valid_actor_label(m.group(1))
+        if found:
+            return found
+    m = _BODY_ACTOR_ZH.match(raw)
+    if m:
+        found = _valid_actor_label(m.group(1))
+        if found:
+            return found
+    for head in (row["mem_subject"], row["heading_full"], row["heading"]):
+        if not head:
+            continue
+        m = _HEAD_ACTOR_EN.match(str(head).strip())
+        if m:
+            found = _valid_actor_label(m.group(1))
+            if found:
+                return found
+    return None
+
+
+def _format_speaker(actor, write_actor, *, privacy, allow_private):
+    if privacy == "private" and not allow_private:
+        return None
+    if isinstance(actor, str):
+        label = actor.strip()[:32]
+        if label and label.casefold() not in _FORBIDDEN_SPEAKER_VALUES:
+            return label
+    mapped = _WRITE_ACTOR_MAP.get(write_actor)
+    if mapped and mapped.casefold() not in _FORBIDDEN_SPEAKER_VALUES:
+        return mapped
+    return None
+
+
+def _infer_provenance(raw_text, write_actor, source_kind):
+    text = raw_text or ""
+    if re.search(r"\[假设\]", text, re.I):
+        return "h"
+    if re.search(r"\[引用\]", text, re.I):
+        return "q"
+    if write_actor == "agent_auto" or source_kind in ("auto_distill", "auto_joke", "window_distill"):
+        return "i"
+    return "d"
+
+
+def _has_digit_conflict(query, candidate_text):
+    if not query or not re.search(r"\d", query):
+        return False
+    q_norm = unicodedata.normalize("NFKC", query).lower()
+    cand_norm = unicodedata.normalize("NFKC", candidate_text or "").lower()
+    # 1. Exact multi-dot version / IP literals (e.g. 3.13.2, 10.20.30.40)
+    for ver in _ASCII_VER_RE.findall(q_norm):
+        if not re.search(r"(?<!\d)" + re.escape(ver) + r"(?!\d)", cand_norm):
+            return True
+    # 2. Trailing-zero software versions (e.g. Python 3.10 vs 3.1) when not currency/percent
+    if not re.search(r"[$￥€¥%]", q_norm):
+        for ver in _ASCII_TRAILING_ZERO_VER_RE.findall(q_norm):
+            if not re.search(r"(?<!\d)" + re.escape(ver) + r"(?!\d)", cand_norm):
+                return True
+    # 3. ASCII numeric/quantity literals checked against quantities.py + ASCII numeric tokens
+    cand_nums = set()
+    try:
+        for val, _unit in extract_quantities(cand_norm):
+            cand_nums.add(abs(val))
+    except (InvalidOperation, ValueError, TypeError):
+        pass
+    for tok in _ASCII_NUM_RE.findall(cand_norm):
+        try:
+            cand_nums.add(abs(Decimal(tok)))
+        except InvalidOperation:
+            pass
+    for tok in _ASCII_NUM_RE.findall(q_norm):
+        try:
+            q_num = abs(Decimal(tok))
+        except InvalidOperation:
+            continue
+        if q_num not in cand_nums:
+            return True
+    return False
 
 
 def _digest(text):
@@ -78,10 +260,12 @@ def prewarm_revision():
 
 
 def clear_prewarm_cache():
-    global _PREWARM_REVISION, _PREWARM_TIMER
+    global _PREWARM_REVISION, _PREWARM_TIMER, _PREWARM_RANK_WIDTH, _PREWARM_RANK_MODE
     with _PREWARM_LOCK:
         _PREWARM_REVISION += 1  # Also invalidate speculative inference still in flight.
         _PREWARM_CACHE.clear()
+        _PREWARM_RANK_WIDTH = None
+        _PREWARM_RANK_MODE = None
         if _PREWARM_TIMER is not None:
             _PREWARM_TIMER.cancel()
             _PREWARM_TIMER = None
@@ -118,38 +302,66 @@ def has_prewarm_entries():
         return bool(_PREWARM_CACHE)
 
 
-def get_prewarm_entry(key, *, max_length=None):
+def get_prewarm_entry(key, *, max_length=None, instruct_mode=_UNSET):
     key = _cache_identity(key)
     with _PREWARM_LOCK:
         _expire_prewarm(time.monotonic())
         entry = _PREWARM_CACHE.get(key)
         if entry is not None:
             vector = entry["query_embedding"]
-            compatible = max_length is None or max_length == _PREWARM_RANK_WIDTH
-            return dict(expires_at=entry["expires_at"], query_embedding=vector.copy() if vector is not None else None,
-                        rerank_scores=entry["rerank_scores"].copy() if compatible else {})
+            width_ok = max_length is None or (
+                max_length == _PREWARM_RANK_WIDTH and max_length == entry.get("max_length")
+            )
+            mode_ok = instruct_mode is _UNSET or (
+                instruct_mode == _PREWARM_RANK_MODE and instruct_mode == entry.get("instruct_mode")
+            )
+            compatible = width_ok and mode_ok
+            return dict(
+                expires_at=entry["expires_at"],
+                query_embedding=vector.copy() if vector is not None else None,
+                rerank_scores=entry["rerank_scores"].copy() if compatible else {},
+                rerank_margins=entry["rerank_margins"].copy() if compatible else {},
+                rerank_temp=entry["rerank_temp"] if compatible else None,
+            )
 
 
-def put_prewarm_entry(key, query_embedding, rerank_scores, *, revision=None, max_length=384):
-    global _PREWARM_RANK_WIDTH
+def put_prewarm_entry(key, query_embedding, rerank_scores, *, revision=None, max_length=384,
+                      instruct_mode=None, rerank_margins=None, rerank_temp=None):
+    global _PREWARM_RANK_WIDTH, _PREWARM_RANK_MODE
     key = _cache_identity(key)
     if any(not re.fullmatch("[0-9a-f]{64}", digest) for digest in rerank_scores):
         raise ValueError("prewarm requires text digests")
+    raw_margins = rerank_margins or {}
+    if any(not re.fullmatch("[0-9a-f]{64}", digest) for digest in raw_margins):
+        raise ValueError("prewarm margins require text digests")
     vector = list(map(float, query_embedding)) if query_embedding is not None else None
     scores = {digest: float(score) for digest, score in rerank_scores.items()}
+    margins = {digest: float(m) for digest, m in raw_margins.items() if isinstance(m, (int, float)) and math.isfinite(m)}
+    temp = float(rerank_temp) if isinstance(rerank_temp, (int, float)) and math.isfinite(rerank_temp) and rerank_temp > 0 else None
     with _PREWARM_LOCK:
         if revision is not None and revision != _PREWARM_REVISION:
             return False
         now = time.monotonic()
         _expire_prewarm(now)
         _PREWARM_CACHE.pop(key, None)
-        # All automatic prewarms share a model. If its input limit changes,
-        # keep the vectors but discard scores from differently truncated chunks.
-        if scores and max_length != _PREWARM_RANK_WIDTH:
+        # All automatic prewarms share a model. If its input limit or instruct mode changes,
+        # keep the vectors but discard scores/margins from incompatible rerank settings.
+        if scores and (max_length != _PREWARM_RANK_WIDTH or instruct_mode != _PREWARM_RANK_MODE):
             for entry in _PREWARM_CACHE.values():
                 entry["rerank_scores"].clear()
+                entry["rerank_margins"].clear()
+                entry["rerank_temp"] = None
             _PREWARM_RANK_WIDTH = max_length
-        _PREWARM_CACHE[key] = dict(expires_at=now + 10.0, query_embedding=vector, rerank_scores=scores)
+            _PREWARM_RANK_MODE = instruct_mode
+        _PREWARM_CACHE[key] = dict(
+            expires_at=now + 10.0,
+            query_embedding=vector,
+            rerank_scores=scores,
+            rerank_margins=margins,
+            rerank_temp=temp,
+            max_length=max_length,
+            instruct_mode=instruct_mode,
+        )
         while len(_PREWARM_CACHE) > 2:
             _PREWARM_CACHE.popitem(last=False)
         _schedule_expiry(now)
@@ -159,21 +371,50 @@ def put_prewarm_entry(key, query_embedding, rerank_scores, *, revision=None, max
 def score_documents(reranker, cue, docs, *, cache_key, prewarm, metadata, **options):
     # Hash the exact model-facing chunk, including its title and any focused passage.
     # Recheck at scoring time in case a purge or expiry occurred during candidate fetch.
-    entry = get_prewarm_entry(cache_key, max_length=options["max_length"]) if cache_key else None
+    instruct_mode = options.get("instruct_mode")
+    entry = (
+        get_prewarm_entry(cache_key, max_length=options["max_length"], instruct_mode=instruct_mode)
+        if cache_key
+        else None
+    )
     if entry and entry["rerank_scores"]:
         scores = entry["rerank_scores"]
         digests = [_digest(doc) for doc in docs]
         if all(digest in scores for digest in digests):
             metadata["prewarm_rerank_hit"] = True
-            return {"scores": [scores[digest] for digest in digests], "model_used": options["model"]}
+            res = {"scores": [scores[digest] for digest in digests], "model_used": options["model"]}
+            cached_margins = entry.get("rerank_margins") or {}
+            if all(digest in cached_margins for digest in digests):
+                res["margins"] = [cached_margins[digest] for digest in digests]
+            if entry.get("rerank_temp") is not None:
+                res["temp"] = entry["rerank_temp"]
+            return res
     if prewarm is not None and prewarm["revision"] != prewarm_revision():
         raise core_text.BackendUnavailable("revoked")
-    response = reranker.rerank(cue, docs, **options)
+    try:
+        response = reranker.rerank(cue, docs, **options)
+    except TypeError as exc:
+        if "instruct_mode" in options and "instruct_mode" in str(exc):
+            fallback_opts = {k: v for k, v in options.items() if k != "instruct_mode"}
+            response = reranker.rerank(cue, docs, **fallback_opts)
+        else:
+            raise
     if prewarm is not None and not response.get("fallback_reason") and response["model_used"] == options["model"]:
         scores = response["scores"]
         if len(scores) == len(docs) and all(0 <= score <= 1 for score in scores):
             prewarm["max_length"] = options["max_length"]
+            prewarm["instruct_mode"] = instruct_mode
             prewarm["rerank_scores"] = {_digest(doc): float(score) for doc, score in zip(docs, scores)}
+            raw_margins = response.get("margins")
+            if (
+                isinstance(raw_margins, list)
+                and len(raw_margins) == len(docs)
+                and all(isinstance(m, (int, float)) and math.isfinite(m) for m in raw_margins)
+            ):
+                prewarm["rerank_margins"] = {_digest(doc): float(m) for doc, m in zip(docs, raw_margins)}
+            raw_temp = response.get("temp")
+            if isinstance(raw_temp, (int, float)) and math.isfinite(raw_temp) and raw_temp > 0:
+                prewarm["rerank_temp"] = float(raw_temp)
     return response
 
 
@@ -273,13 +514,15 @@ class SupervisedReranker:
     def __init__(self, supervisor, timeout=1.5):
         self.supervisor, self.timeout = supervisor, timeout
 
-    def rerank(self, query, docs, *, model="0.6b", max_length=384, deadline=None, centers=None):
+    def rerank(self, query, docs, *, model="0.6b", max_length=384, deadline=None, centers=None, instruct_mode=None):
         if security.contains_credential(query, *docs):
             raise core_text.BackendUnavailable("credential_query")
         try:
             remaining = self.timeout if deadline is None else min(self.timeout, deadline-time.monotonic())
-            response = self.supervisor.endpoint("rerank").request("/rerank", dict(
-                query=query, docs=docs, max_length=max_length, model="0.6b", temp=2.5,centers=centers), remaining)
+            payload = dict(query=query, docs=docs, max_length=max_length, model="0.6b", temp=2.5, centers=centers)
+            if instruct_mode is not None:
+                payload["instruct_mode"] = instruct_mode
+            response = self.supervisor.endpoint("rerank").request("/rerank", payload, remaining)
             if (response["model_used"] != "0.6b" or len(response["scores"]) != len(docs)
                     or not all(0 <= x <= 1 for x in response["scores"])):
                 raise ValueError("invalid rerank")
@@ -383,7 +626,7 @@ def _embed_query(embedder, query, deadline, remaining_budget, purpose, metadata)
 
 
 def vector_scores(conn, query, embedder, deadline, now_budget, retrieval_profile="v2_safe", *,
-                  purpose="auto", cache_key=None, prewarm=None, metadata=None):
+                  purpose="auto", cache_key=None, prewarm=None, metadata=None, query_vec_out=None):
     if metadata is None:
         metadata = {}
     metadata.update(embed_ms=0.0, embed_fallback=None)
@@ -405,16 +648,21 @@ def vector_scores(conn, query, embedder, deadline, now_budget, retrieval_profile
         if embedding is None:
             return {}
         vector = np.asarray(embedding, dtype=np.float32)
+        norm = np.linalg.norm(vector)
+        if not norm or not np.isfinite(norm) or vector.ndim != 1:
+            return {}
+        unit_q = vector / norm
+        if query_vec_out is not None:
+            query_vec_out.append(unit_q)
         backend = vector_backend(embedder, retrieval_profile)
         if prewarm is not None and backend not in shadow.BACKENDS:
             # The legacy vector cache builds an on-disk sidecar on its first lookup.
             ids, matrix = core_db._load_vector_block(conn, backend, refresh=True)
         else:
             ids, matrix = vector_block(conn, backend)
-        norm = np.linalg.norm(vector)
-        if not ids.size or not norm or matrix.shape[1:] != vector.shape:
+        if not ids.size or matrix.shape[1:] != vector.shape:
             return {}
-        sims = np.einsum("ij,j->i",matrix,vector/norm) if ids.size<4096 else matrix @ (vector / norm)
+        sims = np.einsum("ij,j->i", matrix, unit_q) if ids.size < 4096 else matrix @ unit_q
         indexes = np.argsort(-sims)[:80]
         return {int(ids[index]): float(sims[index]) for index in indexes if sims[index] > 0}
     except (core_text.BackendUnavailable, IndexError, ValueError, TypeError, AttributeError):
@@ -555,15 +803,23 @@ def _fuse_candidate(row, fields, hits, *, live, terms, title_patterns, now):
         routes.append("title")
     score = 0 if live else ((core_db.fuse(cos, fts, recency, salience) + 0.05 * ("graph" in routes) + 0.08 * ("time" in routes)
               + 0.043 * min(title_hits, 3)) * strength)
+    observed_at = _first_timestamp(
+        row["mem_observed_at"] if "mem_observed_at" in row.keys() else None,
+        row["mem_created_at"] if "mem_created_at" in row.keys() else None,
+        row["mtime"],
+    )
     item = {"chunk_id": cid, **fields, "heading": row["heading"] or "",
             "heading_full": heading, "subject": row["mem_subject"] or heading, "text": raw,
             "tier": row["tier"], "kind": row["kind"],
             "retention_tier": row["retention_tier"], "write_actor": row["write_actor"],
-            "status": row["status"], "mtime": row["mtime"], "chunk_index": row["chunk_index"],
+            "status": row["status"], "mtime": row["mtime"], "observed_at": observed_at,
+            "chunk_index": row["chunk_index"],
             "chunk_total": row["chunk_total"], "parent_id": row["parent_id"],
-            "cos": cos, "rr": None, "fts": fts, "recency": recency, "salience": salience,
+            "cos": cos, "raw_cos": None, "rr": None, "fts": fts, "recency": recency, "salience": salience,
             "base": score, "final": score, "strength": strength, "routes": routes,
-            "matched_terms": [term for term in terms if term in raw or term in heading]}
+            "matched_terms": [term for term in terms if term in raw or term in heading],
+            "_actor": _extract_actor(row), "_raw_text": raw,
+            "_memory_source_kind": row["memory_source_kind"]}
     if live:
         if row["mem_id"] is None and raw.strip() and not c1.shell(raw):
             section = heading.rsplit(" > ", 1)[-1].strip()
@@ -679,16 +935,49 @@ def _select_safe(candidates, pool, metadata, hits, *, query, terms, patterns, ga
     return select_evidence(candidates, top_k=top_k, budget=budget, gate=gate, preferred_id=None)
 
 
-def _shape_recall(conn, picked, metadata, *, ctx, live, patterns, purpose, budget, deadline):
+def _shape_recall(conn, picked, metadata, *, query="", ctx, live, patterns, purpose, budget, deadline):
     level = metadata["level"]
     if metadata.get("prewarm_rerank_hit"):
         metadata["rerank_ms"] = 0.0
+    q_actors = c1.queried_actors(query)
+    allow_private = ctx.get("allow_private") is True
     for rank, item in enumerate(picked, 1):
-        item.update(rank=rank, retrieval_rank=rank, id=f"chunk:{item['chunk_id']}", score=round(item["final"], 6),
-                    parts={k: item[k] for k in ("cos", "rr", "fts", "recency", "salience")},
-                    sibling_context=[])
+        raw_text = item.pop("_raw_text", item["text"])
+        actor = item.pop("_actor", None)
+        mem_source_kind = item.pop("_memory_source_kind", None)
+        am = item.pop("actor_match", None)
+        if am is None:
+            am = c1.classify_actor(q_actors, actor, raw_text)
+        actor_mismatch = bool(item.pop("actor_mismatch", am in c1.HARD_ACTOR_CONFLICTS))
+        speaker = _format_speaker(actor, item.get("write_actor"),
+                                  privacy=item.get("privacy"), allow_private=allow_private)
+        provenance = _infer_provenance(raw_text, item.get("write_actor"), mem_source_kind)
+        digit_conflict = _has_digit_conflict(
+            query, (item.get("heading_full") or item.get("heading") or "") + "\n" + (item.get("text") or "")
+        )
+        raw_cos = item.get("raw_cos")
+        if raw_cos is not None and not (isinstance(raw_cos, (int, float)) and math.isfinite(raw_cos)):
+            raw_cos = None
+        item.update(
+            rank=rank,
+            retrieval_rank=rank,
+            id=f"chunk:{item['chunk_id']}",
+            score=round(item["final"], 6),
+            observed_at=item.get("observed_at"),
+            speaker=speaker,
+            provenance=provenance,
+            parts={
+                **{k: item[k] for k in ("cos", "rr", "fts", "recency", "salience")},
+                "raw_cos": float(raw_cos) if raw_cos is not None else None,
+                "digit_conflict": bool(digit_conflict),
+                "actor_match": am,
+                "actor_mismatch": actor_mismatch,
+                "rr_evidence": item.get("rr_evidence"),
+            },
+            sibling_context=[],
+        )
         if live:
-            item["parts"].update(title=item["title"], rr_evidence=item.get("rr_evidence"), level=level,
+            item["parts"].update(title=item["title"], level=level,
                                  literal=item.get("literal_track", False), c1=True)
     if live:
         return picked, metadata
@@ -744,8 +1033,10 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
         cache_key = prewarm_key(conn, query, retrieval_profile)
     rank_key = cache_key if not focused_query or focused_query == query else None
     embed_meta = {}
+    qv_box = []
     vectors = vector_scores(conn, query, embedder, deadline, deadline - time.monotonic(), retrieval_profile,
-                            purpose=purpose, cache_key=cache_key, prewarm=prewarm, metadata=embed_meta)
+                            purpose=purpose, cache_key=cache_key, prewarm=prewarm, metadata=embed_meta,
+                            query_vec_out=qv_box)
     hits = _gather_routes(conn, query, vectors, live=live, contextual_terms=contextual_terms, deadline=deadline,
                           now=now, current_user_text=current_user_text,
                           source_filter=source_filter, section_filter=section_filter, allow_private=allow_private)
@@ -756,6 +1047,26 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
     candidates = _gather_candidates(
         conn, query, hits, live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms)
 
+    raw_vec_map = {}
+    qv = qv_box[0] if qv_box else None
+    if candidates and (vectors or qv is not None):
+        try:
+            raw_ids, raw_mat = shadow.ram_block(conn, shadow.RAW)
+        except Exception:
+            raw_ids, raw_mat = None, None
+        if raw_ids is not None and raw_ids.size and raw_mat.ndim == 2:
+            for item in candidates:
+                cid = item["chunk_id"]
+                pos = int(np.searchsorted(raw_ids, cid))
+                if pos < raw_ids.size and int(raw_ids[pos]) == cid:
+                    vec = raw_mat[pos]
+                    if live:
+                        raw_vec_map[cid] = vec
+                    if qv is not None and vec.shape == qv.shape:
+                        val = float(vec @ qv)
+                        if math.isfinite(val):
+                            item["raw_cos"] = val
+
     cue = (focused_query or query)[:220]
     if live:
         patterns = core_text.window_patterns(anchors=(*context_anchors, *c1.literals(query)), current_terms=current_terms,
@@ -765,7 +1076,7 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
             reranker=reranker, model=model, deadline=deadline, gate=gate, successors=hits.links,
             preferred=None, terms=terms, top_k=top_k,
             budget=budget, stitch=lambda item: _stitch_fragments(conn, item, ctx), count_gray=count_gray,
-            cache_key=rank_key, prewarm=prewarm)
+            cache_key=rank_key, prewarm=prewarm, raw_vec_map=raw_vec_map)
     else:
         pool, metadata = _rerank_safe(candidates, cue, level=level, purpose=purpose, reranker=reranker,
                                       model=model, deadline=deadline, cache_key=rank_key, prewarm=prewarm)
@@ -774,5 +1085,5 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
         picked = _select_safe(candidates, pool, metadata, hits, query=query, terms=terms, patterns=patterns,
                               gate=gate, level=level, top_k=top_k, budget=budget)
     metadata.update(embed_meta)
-    return _shape_recall(conn, picked, metadata, ctx=ctx, live=live, patterns=patterns, purpose=purpose,
+    return _shape_recall(conn, picked, metadata, query=query, ctx=ctx, live=live, patterns=patterns, purpose=purpose,
                          budget=budget, deadline=deadline)

@@ -391,6 +391,8 @@ def ram_block(conn, backend):
                     _ram.move_to_end(key)
                     while len(_ram)>6:
                         _ram.popitem(last=False)
+            if block[0].size == 0:
+                return block
             dirty = [r[0] for r in conn.execute("SELECT chunk_id FROM vector_dirty WHERE backend=?",(backend,))]
             if dirty:
                 mask = ~np.isin(block[0],dirty)

@@ -21,6 +21,15 @@ PREFIX = ('<|im_start|>system\nJudge whether the Document meets the requirements
 SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
 DEFAULT_INSTRUCT = "Retrieve memory passages that answer the query or give the applicable rule."
 C1_INSTRUCT = "Retrieve passages about the same topic, including relevant examples, partial clues and related rules."
+STRICT_ATTR_INSTRUCT = (
+    "Answer yes only if the Document directly answers the Query "
+    "with the exact same person, entity, and specific aspect."
+)
+INSTRUCTS = {
+    "default": DEFAULT_INSTRUCT,
+    "clue": C1_INSTRUCT,
+    "strict_attr": STRICT_ATTR_INSTRUCT,
+}
 
 TEMP = 2.5
 log = logging.getLogger(__name__)
@@ -113,19 +122,38 @@ class QwenModel:
         del model
         self.split_auto = False
         self.auto_mib = None
-        self.margins("本地检索", ["检索预热" * 256]*9 + ["短句"], DEFAULT_INSTRUCT, 384)
+        self._base_free_mib = os.environ.pop("B6_BASE_FREE_MIB", None)
+        self.margins("本地检索", ["检索预热" * 16, "短句"], C1_INSTRUCT, 128, centers=[0, 0])
         torch.cuda.synchronize()
-        baseline = os.environ.pop("B6_BASE_FREE_MIB", None)
+
+    def prime_auto_budget(self, abort_check=None):
+        if abort_check and abort_check():
+            return
+        self.margins("本地检索", ["检索预热" * 256] * 9 + ["短句"], DEFAULT_INSTRUCT, 384)
+        self.torch.cuda.synchronize()
+        baseline = self._base_free_mib
         if baseline is not None:
-            from sandbox_v2.runtime_win import Nvml
-            from contextlib import closing
-            with closing(Nvml()) as nv:
-                self.auto_mib = float(baseline)-nv()
-            if self.auto_mib>2580:
-                self.split_auto = True
-                torch.cuda.empty_cache()
-                self.margins("本地检索", ["检索预热"*256]*10, DEFAULT_INSTRUCT, 384)
-                torch.cuda.synchronize()
+            free_mib = None
+            try:
+                from sandbox_v2.runtime_win import Nvml
+                from contextlib import closing
+                with closing(Nvml()) as nv:
+                    free_mib = float(nv())
+            except Exception:
+                try:
+                    free_bytes, _total_bytes = self.torch.cuda.mem_get_info()
+                    free_mib = free_bytes / 1048576.0
+                except Exception:
+                    free_mib = None
+            if free_mib is not None:
+                self.auto_mib = float(baseline) - free_mib
+                if self.auto_mib > 2580:
+                    self.split_auto = True
+                    self.torch.cuda.empty_cache()
+                    if abort_check and abort_check():
+                        return
+                    self.margins("本地检索", ["检索预热" * 256] * 10, DEFAULT_INSTRUCT, 384)
+                    self.torch.cuda.synchronize()
 
     def margins(self, query, docs, instruct, max_length, centers=None):
         if centers is None:
@@ -250,20 +278,38 @@ class Handler(BaseHTTPRequestHandler):
             docs, query = data.get("docs"), data.get("query")
             limit = data.get("max_length", 448)
             centers = data.get("centers")
+            instruct_mode = data.get("instruct_mode")
             if (not isinstance(query, str) or not isinstance(docs, list) or not 1 <= len(docs) <= 50
                     or not all(isinstance(doc, str) for doc in docs)
                     or type(limit) is not int or not 128 <= limit <= 448
                     or data.get("model", "0.6b") != "0.6b" or data.get("temp", TEMP) != TEMP):
                 raise ValueError("invalid request")
+            if instruct_mode is not None and (not isinstance(instruct_mode, str) or instruct_mode not in INSTRUCTS):
+                raise ValueError("invalid instruct_mode")
             if centers is not None and (not isinstance(centers,list) or len(centers)!=len(docs)
                     or any(type(i)!=int or not 0<=i<=len(doc) for doc,i in zip(docs,centers))):
                 raise ValueError("invalid centers")
-            if not self.server.busy.acquire(False):
+            if getattr(self.server, "priming", False):
+                waiting = getattr(self.server, "live_waiting", None)
+                if waiting is not None:
+                    waiting.set()
+                acquired = self.server.busy.acquire(timeout=2.0)
+            else:
+                acquired = self.server.busy.acquire(False)
+                if not acquired and getattr(self.server, "priming", False):
+                    waiting = getattr(self.server, "live_waiting", None)
+                    if waiting is not None:
+                        waiting.set()
+                    acquired = self.server.busy.acquire(timeout=2.0)
+            if not acquired:
                 self._reply(503, {"error":"busy"})
                 return
             try:
                 start = time.monotonic()
-                instruction = C1_INSTRUCT if centers is not None else DEFAULT_INSTRUCT
+                if instruct_mode is not None:
+                    instruction = INSTRUCTS[instruct_mode]
+                else:
+                    instruction = C1_INSTRUCT if centers is not None else DEFAULT_INSTRUCT
                 margins, batches, spans = self.server.model.margins(query, docs, instruction, limit,centers)
                 result = {"model_used":"0.6b", "margins":margins, "temp":TEMP,
                           "scores":score_margins(margins, TEMP), "batches":batches,
@@ -294,8 +340,24 @@ def main():
         server.server_bind()
         server.key = key
         server.busy = threading.Lock()
+        server.priming = False
+        server.live_waiting = threading.Event()
         server.model = QwenModel(torch, Path(args.model_dir))
         server.server_activate()
+
+        def background_prime():
+            if not server.busy.acquire(blocking=False):
+                return
+            server.priming = True
+            try:
+                server.model.prime_auto_budget(abort_check=server.live_waiting.is_set)
+            except Exception:
+                log.debug("background_prime skipped", exc_info=True)
+            finally:
+                server.priming = False
+                server.busy.release()
+
+        threading.Thread(target=background_prime, name="reranker-bg-prime", daemon=True).start()
         server.serve_forever()
 
 

@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import stat
 import sys
 import threading
 import time
 import weakref
 import tempfile
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import dataclass, field
 
@@ -35,6 +37,80 @@ _LLAMA_REQUIRED = (
 REQUIRED = {GGUF, *_LLAMA_REQUIRED,
             *(RERANK + "/" + name for name in
               ("model.safetensors", "config.json", "tokenizer.json", "tokenizer_config.json"))}
+_ASSET_INSPECT_CACHE = OrderedDict()
+_ASSET_INSPECT_LOCK = threading.Lock()
+_CUDA_CACHE_MAXSIZE = "536870912"
+
+
+def _is_reparse_or_symlink(path):
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+        st = os.lstat(path)
+        if os.name == "nt":
+            if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
+                return True
+        elif hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return True
+        return stat.S_ISLNK(st.st_mode)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _prepare_cuda_cache_env(base_dir=None):
+    """Return (tmp_dir, cuda_env_updates) with CWE-377 symlink/reparse hardening."""
+    root_tmp = Path(base_dir) if base_dir is not None else Path(tempfile.gettempdir())
+    if os.name == "nt":
+        parent = root_tmp / "dsh-memory-models-tmp"
+    else:
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        parent = root_tmp / f"dsh-memory-models-tmp-{uid}"
+    cuda_cache = parent / "cuda_cache"
+    fallback = {"CUDA_CACHE_DISABLE": "1", "CUDA_MODULE_LOADING": "LAZY"}
+
+    def _safe_dir(path, expected_parent_resolved):
+        if _is_reparse_or_symlink(path):
+            return False
+        if path.exists() and not path.is_dir():
+            return False
+        if not path.exists():
+            if os.name == "nt":
+                path.mkdir(parents=False, exist_ok=True)
+            else:
+                path.mkdir(mode=0o700, parents=False, exist_ok=True)
+        if _is_reparse_or_symlink(path) or not path.is_dir():
+            return False
+        if path.resolve() != expected_parent_resolved / path.name:
+            return False
+        if os.name != "nt":
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if not (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()):
+                    return False
+                os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        return True
+
+    try:
+        root_resolved = root_tmp.resolve()
+        if not _safe_dir(parent, root_resolved):
+            return None, fallback
+        if not _safe_dir(cuda_cache, parent.resolve()):
+            return parent, fallback
+        return parent, {
+            "CUDA_CACHE_DISABLE": "0",
+            "CUDA_CACHE_PATH": str(cuda_cache),
+            "CUDA_CACHE_MAXSIZE": _CUDA_CACHE_MAXSIZE,
+            "CUDA_MODULE_LOADING": "LAZY",
+        }
+    except OSError:
+        return None, fallback
 
 
 class ModelAssetError(ValueError):
@@ -61,7 +137,8 @@ def inspect_model_assets(model_asset_root=None):
     """Offline check. Never follow a manifest path outside the selected asset directory."""
     candidates = model_candidates(model_asset_root)
     root = next((p for p in candidates if p.is_absolute() and (p / MANIFEST).is_file()), candidates[0])
-    report = dict(ok=False, root=str(root.absolute()), searched=[str(p.absolute()) for p in candidates],
+    searched = [str(p.absolute()) for p in candidates]
+    report = dict(ok=False, root=str(root.absolute()), searched=searched,
                   exists=root.is_absolute() and root.is_dir(), checked=0, missing=[], mismatched=[])
     if not root.is_absolute():
         return dict(report, error="absolute_model_root_required")
@@ -74,7 +151,8 @@ def inspect_model_assets(model_asset_root=None):
         if manifest.resolve() != manifest:
             raise ValueError
         content = manifest.read_bytes()
-        report["manifestSha256"] = hashlib.sha256(content).hexdigest()
+        manifest_sha = hashlib.sha256(content).hexdigest()
+        report["manifestSha256"] = manifest_sha
         files = json.loads(content)["files"]
         if not isinstance(files, dict):
             raise ValueError
@@ -89,22 +167,45 @@ def inspect_model_assets(model_asset_root=None):
             if folder.resolve() != folder:
                 raise ValueError
             required.update(p.relative_to(root).as_posix() for p in folder.rglob("*") if p.is_file())
-        for name in sorted(required):
+        ordered_names = sorted(required)
+        sig_entries = []
+        assets = []
+        for name in ordered_names:
             asset = root / name
             if asset.resolve() != asset or not asset.resolve().is_relative_to(root):
                 raise ValueError
-            if not asset.is_file() or name not in files:
-                report["missing"].append(name)
-                continue
-            with asset.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            report["checked"] += 1
-            if actual != files[name].lower():
-                report["mismatched"].append(name)
+            if asset.is_file():
+                st = asset.stat()
+                sig_entries.append((name, st.st_size, st.st_mtime_ns))
+                assets.append((name, asset))
+            else:
+                sig_entries.append((name, None, None))
+                assets.append((name, None))
+        cache_key = (str(root), manifest_sha, tuple(sig_entries))
+        with _ASSET_INSPECT_LOCK:
+            cached = _ASSET_INSPECT_CACHE.get(cache_key)
+            if cached is not None:
+                _ASSET_INSPECT_CACHE.move_to_end(cache_key)
+                return dict(cached, searched=list(searched),
+                            missing=list(cached["missing"]), mismatched=list(cached["mismatched"]))
+            for name, asset in assets:
+                if asset is None or name not in files:
+                    report["missing"].append(name)
+                    continue
+                with asset.open("rb") as stream:
+                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                report["checked"] += 1
+                if actual != files[name].lower():
+                    report["mismatched"].append(name)
+            report["ok"] = not (report["missing"] or report["mismatched"])
+            _ASSET_INSPECT_CACHE[cache_key] = dict(
+                report, missing=list(report["missing"]), mismatched=list(report["mismatched"])
+            )
+            while len(_ASSET_INSPECT_CACHE) > 8:
+                _ASSET_INSPECT_CACHE.popitem(last=False)
+            return report
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return dict(report, error="invalid_model_manifest")
-    report["ok"] = not (report["missing"] or report["mismatched"])
-    return report
 
 
 def resolve_model_root(model_asset_root=None):
@@ -274,22 +375,25 @@ class ModelSupervisor:
         self.probe, self.monitor = nvml_probe, monitor
         self._native = self._thread = self.job = None
         self._lock = threading.RLock()
+        self._cap_locks = {"embed": threading.Lock(), "rerank": threading.Lock()}
         self._stop = threading.Event()
         self.children, self.endpoints, self.starts = {}, {}, []
         self.golden_cos = self.verified = None
         self._base_mib = None
 
     def ready(self, name):
-        child = self.children.get(name)
-        return bool(name in self.endpoints and child and child.alive())
+        with self._lock:
+            child = self.children.get(name)
+            return bool(name in self.endpoints and child and child.alive())
 
     def endpoint(self, name):
-        if self._stop.is_set() or not self.allowed() or not self.ready(name):
-            raise RuntimeError("model unavailable")
-        ep = self.endpoints.get(name)
-        if ep is None:
-            raise RuntimeError("unloaded")
-        return ep
+        with self._lock:
+            if self._stop.is_set() or not self.allowed() or not self.ready(name):
+                raise RuntimeError("model unavailable")
+            ep = self.endpoints.get(name)
+            if ep is None:
+                raise RuntimeError("unloaded")
+            return ep
 
     def _command(self, name, ep):
         report = inspect_model_assets(self.model_asset_root)
@@ -299,12 +403,17 @@ class ModelSupervisor:
         if self.rerank_dir and Path(self.rerank_dir).resolve() != root / RERANK:
             raise ModelAssetError(dict(report, ok=False, error="unverified_reranker"))
         self.verified = report["checked"]
-        tmp = Path(tempfile.gettempdir()) / "dsh-memory-models-tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
+        tmp, cuda_env = _prepare_cuda_cache_env()
+        if tmp is None:
+            tmp = Path(tempfile.mkdtemp(prefix="dsh-memory-models-tmp-"))
         env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp), PYTHONDONTWRITEBYTECODE="1",
-                   CUDA_CACHE_DISABLE="1", HF_HOME=str(tmp/"hf"), TORCH_HOME=str(tmp/"torch"),
+                   HF_HOME=str(tmp/"hf"), TORCH_HOME=str(tmp/"torch"),
                    HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1",
                    TOKENIZERS_PARALLELISM="false", CUDA_VISIBLE_DEVICES="0", PYTHONUTF8="1")
+        if cuda_env.get("CUDA_CACHE_DISABLE") == "1":
+            env.pop("CUDA_CACHE_PATH", None)
+            env.pop("CUDA_CACHE_MAXSIZE", None)
+        env.update(cuda_env)
         args = ["--host", "127.0.0.1", "--port", str(ep.port)]
         if name == "embed":
             base = root/"llama-server"
@@ -320,8 +429,10 @@ class ModelSupervisor:
                     "--ubatch-size", "2048", "--parallel", "1", "--flash-attn", "on",
                     *args, "--api-key", ep.key], env, cwd
         env["B4_RERANK_KEY"] = ep.key
-        if self._base_mib is not None:
-            env["B6_BASE_FREE_MIB"] = str(self._base_mib)
+        with self._lock:
+            base_mib = self._base_mib
+        if base_mib is not None:
+            env["B6_BASE_FREE_MIB"] = str(base_mib)
         return [torch_python(), "-B", str(HERE.parent/"reranker_service.py"), *args,
                 "--model-dir", str(root / RERANK)], env, root
 
@@ -342,58 +453,77 @@ class ModelSupervisor:
             raise ValueError("reranker dtype")
 
     def ensure(self, name):
-        if name not in ("embed","rerank"):
+        if name not in ("embed", "rerank"):
             raise ValueError(name)
-        with self._lock:
-            if self._stop.is_set() or not self.allowed() or (name == "rerank" and self.pressure.shed):
-                return None
-            if self.ready(name):
-                return self.endpoints[name]
+        with self._cap_locks[name]:
+            with self._lock:
+                if self._stop.is_set() or not self.allowed() or (name == "rerank" and self.pressure.shed):
+                    return None
+                if self.ready(name):
+                    return self.endpoints[name]
+                need_base = self._base_mib is None and not self.children
             self.unload(name)
-            if not self.children:
+            if need_base:
                 try:
                     with closing(Nvml()) as nv:
-                        self._base_mib = nv()
+                        measured = nv()
                 except OSError:
-                    self._base_mib = None
+                    measured = None
+                with self._lock:
+                    if self._base_mib is None:
+                        self._base_mib = measured
             ep = Endpoint(random_port(), secrets.token_hex(32))
             argv, env, cwd = self._command(name, ep)
-            if self._stop.is_set() or not self.allowed():
-                return None
-            if not self.job:
-                self.job = Job()
-            child = self.children[name] = self.job.spawn(argv, env, cwd)
-            self.starts.append((name, child.pid, ep.port))
+            with self._lock:
+                if self._stop.is_set() or not self.allowed() or (name == "rerank" and self.pressure.shed):
+                    ep.close()
+                    return None
+                if not self.job:
+                    self.job = Job()
+                child = self.children[name] = self.job.spawn(argv, env, cwd)
+                self.starts.append((name, child.pid, ep.port))
             try:
-                end = time.monotonic()+75
+                end = time.monotonic() + 75
                 last = None
-                while child.alive() and time.monotonic()<end and self.allowed() and not self._stop.wait(.1):
+                while child.alive() and time.monotonic() < end and self.allowed() and not self._stop.wait(.1):
                     try:
                         self._check(name, ep)
                     except (OSError, http.client.HTTPException) as e:
                         last = e
                         continue
-                    self.endpoints[name] = ep
-                    if name == "rerank":
-                        self.hot.reset()
-                        if self.monitor and not self._thread:
-                            self._thread = threading.Thread(target=self._watch, daemon=True, name="nvml-pressure")
-                            self._thread.start()
+                    with self._lock:
+                        if self._stop.is_set() or not self.allowed() or self.children.get(name) is not child:
+                            raise RuntimeError(f"{name} interrupted during startup")
+                        self.endpoints[name] = ep
+                        if name == "rerank":
+                            self.hot.reset()
+                            if self.monitor and not self._thread:
+                                self._thread = threading.Thread(target=self._watch, daemon=True, name="nvml-pressure")
+                                self._thread.start()
                     return ep
                 raise RuntimeError(f"{name} failed startup, alive={child.alive()}") from last
             except BaseException:
                 ep.close()
-                self.unload(name)
+                with self._lock:
+                    if self.endpoints.get(name) is ep:
+                        self.endpoints.pop(name, None)
+                    owned = self.children.pop(name, None) if self.children.get(name) is child else None
+                    if not self.children:
+                        self._base_mib = None
+                if owned is not None:
+                    owned.stop()
                 raise
 
     def unload(self, name):
         with self._lock:
             ep = self.endpoints.pop(name, None)
-            if ep:
-                ep.close()
-            if name in self.children:
-                self.children[name].stop()
-                del self.children[name]
+            child = self.children.pop(name, None)
+            if not self.children:
+                self._base_mib = None
+        if ep:
+            ep.close()
+        if child:
+            child.stop()
 
     def tick(self, now=None):
         if not self.allowed() or self._stop.is_set():
@@ -421,13 +551,25 @@ class ModelSupervisor:
 
     def close(self):
         self._stop.set()
-        if self._thread:
-            self._thread.join()
         with self._lock:
-            if self.job:
-                self.job.close()
-            for name in list(self.children):
-                self.unload(name)
-            if self._native:
-                self._native.close()
-                self._native = None
+            thread, self._thread = self._thread, None
+        if thread:
+            thread.join()
+        with self._lock:
+            job = self.job
+            self.job = None
+            eps = list(self.endpoints.values())
+            self.endpoints.clear()
+            children = list(self.children.values())
+            self.children.clear()
+            self._base_mib = None
+            native = self._native
+            self._native = None
+        for ep in eps:
+            ep.close()
+        if job:
+            job.close()
+        for child in children:
+            child.stop()
+        if native:
+            native.close()

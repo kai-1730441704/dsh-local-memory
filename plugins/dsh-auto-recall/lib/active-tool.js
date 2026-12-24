@@ -13,6 +13,7 @@ import { answerWindow, retainedBody } from '../window.js';
 import { sanitizeTraceItems } from './decision.js';
 import { withoutContested } from './correction.js';
 import { withProvenance } from './hot-ranking.js';
+import { formatAttributionStamp } from './injection-format.js';
 import {
   ACTIVE_FILTER_CHARS, ACTIVE_MAX_QUERIES, ACTIVE_QUERY_CHARS,
   ACTIVE_TIMEOUT_MS,
@@ -52,7 +53,7 @@ export function createActiveTool({ adoption,
     const attempts = new WeakMap();
     const tool = {
       name: 'dsh_memory_search',
-      description: '补查长期记忆。每轮最多四次调用、两次不同查询，每次至多三条原文。可用英文技术词或中英混合检索。若自动回忆索引或相对路径已指向具体文件和小节（如 svg-effects.md §6.4），且当前提示缺少正文，请填 source 和 section 精准调取原文。',
+      description: '补查长期记忆。每轮最多四次调用、两次不同查询，每次至多五条原文。可用英文技术词或中英混合检索。若自动回忆索引或相对路径已指向具体文件和小节（如 svg-effects.md §6.4），且当前提示缺少正文，请填 source 和 section 精准调取原文。',
       timeoutMs: ACTIVE_TIMEOUT_MS + 500,
       parameters: {
         type: 'object', additionalProperties: false, required: ['query'],
@@ -332,13 +333,14 @@ export function createActiveTool({ adoption,
             if (!retainedBody(item,text,windowOptions)) return [];
             if (item.id != null) seenIds.add(item.id);
             seen.add(comparable(text));
-            return [{ ...item, text: withProvenance(item, text), excerpt: text !== window.text || window.excerpt || item.window?.excerpt }];
+            const hasStamp = Boolean(formatAttributionStamp(item));
+            return [{ ...item, text: hasStamp ? text : withProvenance(item, text), excerpt: text !== window.text || window.excerpt || item.window?.excerpt }];
           });
         const seenArchives = new Set();
         const coldMatches = Array.isArray(result?.cold_matches)
           ? currentItems(result.cold_matches).filter((item) => allowsZoneEvidence(item, activeEvidenceCtx)
             && (permitted || item.privacy !== 'private')
-            && inScope(item) && corroborates(item.text,query,item.parts)
+            && inScope(item) && corroborates(item.text, query, item.parts, item.heading_full || item.heading || item.subject || '')
             && retainedBody(item,item.text,windowOptions)
             && !containsCredential(item.subject, item.text)).filter(item=>{
               const body = comparable(item.text);
@@ -359,10 +361,21 @@ export function createActiveTool({ adoption,
           }),
           ...(coldMatches ? { coldMatches } : {}),
         };
-        // Keep the worker's kind and exposure available to the trimmer without
-        // including private classification fields in the tool response.
+        // Keep non-sensitive attribution and structural metadata available to the
+        // trimmer without including private classification fields in the tool response.
         const {rendered, value:pruned, survivingIds, archiveIds} = boundedSearch(reply,runtimeConfig.activeTokenBudgetEnabled,
-          {...windowOptions, originals: new Map(items.map(item => [item.id,item]))});
+          {...windowOptions, originals: new Map(items.map(item => [item.id, {
+            id: item.id,
+            kind: item.kind,
+            subject: item.subject,
+            heading: item.heading,
+            heading_full: item.heading_full,
+            source: item.source,
+            text: item.text,
+            observed_at: item.observed_at ?? null,
+            speaker: item.speaker ?? null,
+            provenance: item.provenance ?? null,
+          }]))});
         const hot = survivingIds.flatMap((id,i)=>{
           const item = items.find(it=>it.id!=null && it.id===id);
           return item ? [{...item,...pruned.evidence[i]}] : [];

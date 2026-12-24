@@ -21,6 +21,47 @@ export function guardContextText(text) {
 
 const estimateTokens = text => qwenTokens(guardContextText(text));
 
+const SHORT_MONTHS = Object.freeze([
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+]);
+
+const PROVENANCE_CODES = Object.freeze({
+  d: 'd', direct: 'd',
+  q: 'q', quoted: 'q',
+  h: 'h', hypothetical: 'h',
+  i: 'i', inferred: 'i',
+});
+
+export function formatShortDate(ts, zone) {
+  if (ts == null || ts === '' || (typeof ts === 'number' && (!Number.isFinite(ts) || ts <= 0))) return '';
+  const day = ownerDate(ts, zone);
+  const match = day && /^(\d{4})-(\d{2})-(\d{2})$/u.exec(day);
+  if (!match) return '';
+  const month = SHORT_MONTHS[Number(match[2]) - 1];
+  return month ? `${match[1].slice(2)}${month}${Number(match[3])}` : '';
+}
+
+export function normalizeProvenanceCode(value) {
+  if (typeof value !== 'string') return '';
+  return PROVENANCE_CODES[value.trim().toLowerCase()] || '';
+}
+
+function sanitizeSpeaker(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\r\n|\[\]]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 24);
+}
+
+export function formatAttributionStamp(item, { includeTier = false, zone } = {}) {
+  if (!item || typeof item !== 'object') return '';
+  const date = formatShortDate(item.observed_at, zone);
+  const actor = sanitizeSpeaker(item.speaker);
+  const prov = normalizeProvenanceCode(item.provenance);
+  if (!date && !actor && !prov) return '';
+  const tier = includeTier && typeof item.tier === 'string' && item.tier.trim() ? item.tier.trim() : '';
+  return `[${[date, actor, prov, tier].filter(Boolean).join('|')}]`;
+}
+
 function fuzzyOwnerTime(saidAt, nowMs) {
   const day = ownerDate(saidAt);
   const today = ownerDate(nowMs);
@@ -85,12 +126,34 @@ export function formatBoundedInjection(items, {
     S3: '【记忆索引】相关的文档或小节，正文未载入。请勿据此推测。',
     S4: '【记忆检索提示】自动检索未找到可靠片段。无法确认时请如实说明。',
   };
-  const header = (state) => [
-    fallback ? '【热层降级保底片段】' : '',
-    modeHeader(conversationMode, state, association) || headers[state],
-    help(state),
+  const resolveHeader = (state, hasStamped) => {
+    if ((state === 'S1' || state === 'S2') && hasStamped) {
+      if (association) return modeHeader(conversationMode, state, true);
+      if (conversationMode === 'explicit_recall') {
+        return state === 'S1'
+          ? '按原文回忆，核日|主|源|级，异主勿错归，缺失直说。'
+          : '按原文回忆，核日|主|源|级，异主直说，缺失直说。';
+      }
+      if (conversationMode === 'task') {
+        return state === 'S1'
+          ? '直接完成任务，核日|主|源|级，异主勿错归。'
+          : '直接完成任务，核日|主|源|级，异主直说。';
+      }
+      if (!conversationMode) {
+        return state === 'S1'
+          ? '【相关记忆 · 完整片段，勿再调 dsh_memory_search；冲突以最新为准；核日|主|源|级，异主勿错归。】'
+          : '【记忆线索 · 节选；核日|主|源|级，异主直说。】';
+      }
+    }
+    return modeHeader(conversationMode, state, association) || headers[state];
+  };
+  const header = (state, hasStamped = false) => [
     marker,
+    fallback ? '【热层降级保底片段】' : '',
+    resolveHeader(state, hasStamped),
+    help(state),
   ].filter(Boolean).join('\n');
+  const isStamped = (item) => item.tier !== 'C' && Boolean(formatAttributionStamp(item, { includeTier: true }));
   const stateFor = (included) => !included.length ? 'S4'
     : included.every((item) => item.tier === 'C') ? 'S3'
       : included.filter((item) => item.tier !== 'C').slice(0, 2)
@@ -100,14 +163,16 @@ export function formatBoundedInjection(items, {
   let usedChars = 0;
   const charBudget = Math.floor(itemBudget / 0.67);
   const fitsLine = (line, item) => {
-    const state = stateFor([...includedItems, item]);
-    const candidate = [header(state), ...lines, line].join('\n') + footer;
+    const next = [...includedItems, item];
+    const state = stateFor(next);
+    const candidate = [header(state, next.some(isStamped)), ...lines, line].join('\n') + footer;
     return estimateTokens([candidate, cueText].filter(Boolean).join('\n')) <= maxTokens;
   };
-  const overhead = Math.max(...Object.keys(headers).map((state) => [...header(state)].length)) + [...footer].length + 1;
   const { ordered, priority, updated } = correctionOrdering(items, {
     anchors: plan.anchors || [], currentTerms: windowOptions.currentTerms,
   }, evidenceGated);
+  const anyStamped = ordered.some(isStamped);
+  const overhead = Math.max(...Object.keys(headers).map((state) => [...header(state, anyStamped)].length)) + [...footer].length + 1;
   const asksForRule = POLICY_QUESTION.test(currentQuestion)
     || plan.intentSignals?.some((signal) => signal === 'recurrence' || signal === 'persistence');
   const allowFuzzyTime = allowsRrFastPass(currentQuestion);
@@ -123,8 +188,18 @@ export function formatBoundedInjection(items, {
     const rule = RULE_TITLE.test(title) ? `【规则标题: ${title}】 ` : '';
     const section = item.routes?.includes('linked_section') && item.source
       ? `【原文章节: ${item.source.split('/').at(-1)} › ${title}】 ` : '';
-    const label = item.tier === 'C' ? '- [索引] ' : compact ? rule || `[${title}] `
-      : `- [${tag}] ${rule || section || (item.subject ? `${title}：` : '')}`;
+    const stamp = item.tier === 'C' ? '' : formatAttributionStamp(item, { includeTier: true });
+    const speakerNorm = sanitizeSpeaker(item.speaker).toLowerCase();
+    const titleNorm = title.toLowerCase();
+    const textLead = String(item.text || '').trim().slice(0, title.length + 4).toLowerCase();
+    const showTitle = Boolean(item.subject)
+      && titleNorm !== speakerNorm
+      && !(textLead && textLead.startsWith(titleNorm));
+    const corrTag = item.kind === 'correction' && !priority.has(item) ? '[纠错] ' : '';
+    const label = item.tier === 'C' ? '- [索引] '
+      : stamp ? `- ${stamp} ${corrTag}${rule || section || (showTitle ? `${title}：` : '')}`
+        : compact ? rule || `[${title}] `
+          : `- [${tag}] ${rule || section || (item.subject ? `${title}：` : '')}`;
     const status = priority.has(item) ? '【纠错优先 · 冲突时以本条为准】 '
       : updated.has(item) ? '[留意已被纠错更新] ' : '';
     const canFuzzy = allowFuzzyTime
@@ -132,11 +207,14 @@ export function formatBoundedInjection(items, {
       && item.zone !== 'work'
       && item.kind !== 'hot'
       && item.kind !== 'correction'
-      && item.source_kind !== 'skill';
+      && item.source_kind !== 'skill'
+      && !(stamp && formatShortDate(item.observed_at));
     const fuzzyTime = canFuzzy ? fuzzyOwnerTime(item.said_at, nowMsForTime) : '';
     const timeTag = fuzzyTime ? `(${fuzzyTime}) ` : '';
     const prefix = status + label + timeTag;
-    const qualifier = item.tier === 'B' ? '（待确认）' : '';
+    const qualifier = !stamp && item.tier === 'B' ? '（待确认）' : '';
+    const applyProv = (text) => (stamp && normalizeProvenanceCode(item.provenance))
+      ? String(text ?? '') : withProvenance(item, text);
     const available = charBudget - overhead - usedChars;
     const reserve = protectedItems.length === 2 && item === protectedItems[0] ? Math.floor(available / 2) : 0;
     const remaining = available - reserve - [...(prefix + qualifier)].length - 1 - (compressed ? 16 : 0);
@@ -154,12 +232,12 @@ export function formatBoundedInjection(items, {
         ),
       }, part => {
         if (association && (part.excerpt || item.window?.excerpt)) return false;
-        const candidate = prefix + qualifier + formatBody(withProvenance(item, part.text))
+        const candidate = prefix + qualifier + formatBody(applyProv(part.text))
           + (part.excerpt || item.window?.excerpt ? EXCERPT : '');
         return fitsLine(candidate, item) && fitsLine(candidate, { ...item, answersCurrentTurn: true });
       });
     if (!window.text) continue;
-    window.text = withProvenance(item, window.text);
+    window.text = applyProv(window.text);
     const excerpt = window.excerpt || bodyText !== item.text || item.window?.excerpt === true;
     const body = formatBody(window.text);
     const links = requestedLinks(window.text, plan.currentQuery || plan.query, sourceFollowups);
@@ -208,7 +286,7 @@ export function formatBoundedInjection(items, {
   const needsFacts = /还记得|记不记得|回忆|上次|之前说|帮我查|缺少.{0,5}(?:参数|文件|信息)/u.test(currentQuestion || plan.currentQuery || plan.query)
     || plan.missingRequired === true;
   const hintState = includedItems.length || (active && needsFacts && (plan.intentScore ?? 0) >= 3) ? stateFor(includedItems) : null;
-  const renderBlock = () => hintState ? [header(hintState), ...lines].join('\n') + footer : '';
+  const renderBlock = () => hintState ? [header(hintState, includedItems.some(isStamped)), ...lines].join('\n') + footer : '';
   const block = renderBlock();
   const baseText = estimateTokens([block, cueText].filter(Boolean).join('\n')) <= maxTokens ? block : '';
   let text = [baseText, cueText].filter(Boolean).join('\n');

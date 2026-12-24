@@ -39,9 +39,19 @@ def schedule(self):
         self._next_embed_recovery = time.monotonic()+15
 
         def warm():
+            workers = []
             for name in ("embed", "rerank"):
                 if not self.supervisor.ready(name):
-                    ensure(self, name)
+                    worker = threading.Thread(
+                        target=ensure,
+                        args=(self, name),
+                        name=f"local-prewarm-{name}",
+                        daemon=True,
+                    )
+                    worker.start()
+                    workers.append(worker)
+            for worker in workers:
+                worker.join()
 
         self._warmup_thread = threading.Thread(target=warm, name="local-prewarm", daemon=True)
         self._warmup_thread.start()
