@@ -1,7 +1,7 @@
 import { dialogueOnly, modeOffOnly, protectedExposure, workOnly } from './exposure.js';
 
 export function createGovernance({
-  state, worker, getPanelExposure, getAutoRecall, getDshMood, broadcastPanelEvent,
+  state, worker, getPanelExposure, getAutoRecall, getDshMood, getContinuity, broadcastPanelEvent,
   syncProspectiveCache, clearClaims, isPanelPrivateMode, isPanelNoTraceMode,
 }) {
   let pending = 0;
@@ -21,6 +21,7 @@ export function createGovernance({
   const consumers = [
     [getAutoRecall, (api, info) => api.forget?.(info)],
     [getDshMood, api => api.forgetMaterial?.(state.forgetEpoch)],
+    [getContinuity, (api, info) => api.forgetMaterial?.(info.sessionIds ?? [], info)],
   ];
 
   function notify(info, transition = false) {

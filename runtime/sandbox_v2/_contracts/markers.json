@@ -2,7 +2,7 @@
   "lineLabels": [
     "channel:qq",
     "recall",
-    "beijing-clock"
+    "clock"
   ],
   "lineFamily": "context-[a-z0-9_:-]+",
   "memory": "<!--\\s*dsh-memory:[\\s\\S]*?(?:-->|$)",

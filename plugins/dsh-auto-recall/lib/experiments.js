@@ -15,8 +15,8 @@ export function sharingCue(text) {
 // The mention must be copied from a complete, already graded passage.
 export function association(items, question, state, now = Date.now(), drops = {}) {
   const drop = key => { drops[key] = (drops[key] ?? 0) + 1; };
-  if (!sharingCue(question) || state.noTrace || state.privateMode || state.shielded || state.workLocked
-      || state.moodState?.tracks?.V < -0.2 || state.moodState?.ownerDistress || state.moodState?.reconcileBeat > 0) {
+  if (!sharingCue(question) || state?.noTrace || state?.privateMode || state?.workLocked
+      || Boolean(state?.distressed || state?.shielded)) {
     drop('safety');
     return;
   }

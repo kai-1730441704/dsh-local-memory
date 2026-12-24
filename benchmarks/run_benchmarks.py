@@ -18,6 +18,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -231,7 +232,7 @@ def _run_reranker_ab_isolated(model_root: Path) -> dict:
 
 def _build_eval_db(tmp_dir: Path, dataset: dict, embedder=None):
     from sandbox_v2.core import governance as core_gov, ingest, text as core_text
-    from sandbox_v2.retrieval_index import sync_vectors_incremental
+    from sandbox_v2.retrieval_index import sync_clean_fts_incremental, sync_vectors_incremental
     from sandbox_v2.sandbox_guard import connect
     from sandbox_v2.schema import RETENTION, iso_time, transaction
 
@@ -286,6 +287,7 @@ def _build_eval_db(tmp_dir: Path, dataset: dict, embedder=None):
                         )
                     core_text.project_supersessions(conn, old_mid)
 
+        sync_clean_fts_incremental(conn)
         if embedder is not None:
             while True:
                 changed = sync_vectors_incremental(conn, embedder, limit=32)
@@ -293,6 +295,27 @@ def _build_eval_db(tmp_dir: Path, dataset: dict, embedder=None):
                     break
 
     return db_path, id_map
+
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, set):
+        return sorted(_json_safe(v) for v in value)
+    if hasattr(value, "item") and callable(value.item):
+        return value.item()
+    return value
+
+
+def _annotate_items(items: list[dict], rev_map: dict[int, str]) -> list[dict]:
+    annotated = []
+    for it in items:
+        copy = _json_safe(it)
+        copy["ext_id"] = rev_map.get(it.get("mem_id"))
+        annotated.append(copy)
+    return annotated
 
 
 def _evaluate_config(db_path: Path, id_map: dict[str, int], dataset: dict, *, level: str, profile: str, embedder, reranker) -> dict:
@@ -324,6 +347,7 @@ def _evaluate_config(db_path: Path, id_map: dict[str, int], dataset: dict, *, le
                 embedder=embedder if level in ("L0", "L1", "L2") else None,
                 reranker=reranker if level in ("L0", "L1") else None,
                 model="0.6b" if level in ("L0", "L1") else None,
+                level=level if profile != "v2_safe" else None,
                 retrieval_profile=profile,
                 use_prewarm=False,
             )
@@ -360,8 +384,9 @@ def _evaluate_config(db_path: Path, id_map: dict[str, int], dataset: dict, *, le
             ndcg5s.append(ndcg)
 
             cat = q["category"]
-            bucket = by_category.setdefault(cat, {"n": 0, "r3": [], "mrr": []})
+            bucket = by_category.setdefault(cat, {"n": 0, "r1": [], "r3": [], "mrr": []})
             bucket["n"] += 1
+            bucket["r1"].append(hit1)
             bucket["r3"].append(hit3)
             bucket["mrr"].append(rr)
 
@@ -378,12 +403,180 @@ def _evaluate_config(db_path: Path, id_map: dict[str, int], dataset: dict, *, le
         "by_category": {
             cat: {
                 "n": b["n"],
+                "recall_at_1": round(statistics.mean(b["r1"]), 4),
                 "recall_at_3": round(statistics.mean(b["r3"]), 4),
                 "mrr": round(statistics.mean(b["mrr"]), 4),
             }
             for cat, b in sorted(by_category.items())
         },
     }
+
+
+def _evaluate_negative_fpr(
+    db_path: Path,
+    id_map: dict[str, int],
+    dataset: dict,
+    *,
+    level: str,
+    profile: str,
+    embedder,
+    reranker,
+) -> tuple[dict, list[dict]]:
+    """Measure backend-only auto-recall false-positive rate on hard-negative queries."""
+    from sandbox_v2 import retrieval
+    from sandbox_v2.sandbox_guard import connect
+
+    neg_queries = dataset.get("negative_queries") or []
+    rev_map = {mid: ext_id for ext_id, mid in id_map.items()}
+    latencies = []
+    item_counts = []
+    admitted_ids = []
+    by_category: dict[str, dict] = {}
+    records: list[dict] = []
+
+    with closing(connect(db_path, read_only=True)) as conn:
+        for q in neg_queries:
+            t0 = time.perf_counter()
+            items, _meta = retrieval.recall(
+                conn,
+                q["query"],
+                purpose="auto",
+                top_k=6,
+                budget=1200,
+                deadline=time.monotonic() + 5.0,
+                now=time.time(),
+                context={"zone": "global", "explicit": False, "mode": "active"},
+                allow_private=False,
+                embedder=embedder if level in ("L0", "L1", "L2") else None,
+                reranker=reranker if level in ("L0", "L1") else None,
+                model="0.6b" if level in ("L0", "L1") else None,
+                level=level if profile != "v2_safe" else None,
+                retrieval_profile=profile,
+                use_prewarm=False,
+            )
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+            annotated = _annotate_items(items, rev_map)
+            records.append(
+                {
+                    "id": q["id"],
+                    "category": q["category"],
+                    "query": q["query"],
+                    "level": level,
+                    "items": annotated,
+                }
+            )
+            fp = len(items) > 0
+            item_counts.append(len(items))
+            if fp:
+                admitted_ids.append(q["id"])
+            cat = q["category"]
+            bucket = by_category.setdefault(cat, {"total": 0, "false_positives": 0})
+            bucket["total"] += 1
+            if fp:
+                bucket["false_positives"] += 1
+
+    total = len(neg_queries)
+    fp_count = len(admitted_ids)
+    cat_order = [
+        "casual_chitchat",
+        "lexical_overlap_trap",
+        "entity_mismatch",
+        "hypothetical_or_fiction",
+    ]
+    ordered_cats = [c for c in cat_order if c in by_category] + sorted(
+        c for c in by_category if c not in cat_order
+    )
+    summary = {
+        "queries": total,
+        "false_positives": fp_count,
+        "false_positive_rate": round(fp_count / total, 4) if total else 0.0,
+        "avg_items_returned": round(statistics.mean(item_counts), 3) if item_counts else 0.0,
+        "latency_p50_ms": _percentile(latencies, 0.50),
+        "latency_p95_ms": _percentile(latencies, 0.95),
+        "by_category": {
+            cat: {
+                "total": by_category[cat]["total"],
+                "false_positives": by_category[cat]["false_positives"],
+                "false_positive_rate": round(
+                    by_category[cat]["false_positives"] / by_category[cat]["total"], 4
+                ),
+            }
+            for cat in ordered_cats
+        },
+        "admitted_ids": admitted_ids,
+    }
+    return summary, records
+
+
+def _evaluate_host_fpr(
+    db_path: Path,
+    id_map: dict[str, int],
+    dataset: dict,
+    *,
+    level: str,
+    profile: str,
+    embedder,
+    reranker,
+    neg_records: list[dict],
+    tmp_dir: Path,
+) -> dict:
+    """Evaluate full-stack L0 auto-recall through the real JS planner + evidence grader."""
+    from sandbox_v2 import retrieval
+    from sandbox_v2.sandbox_guard import connect
+
+    node_bin = shutil.which("node")
+    eval_script = REPO_ROOT / "benchmarks" / "eval_host_fpr.mjs"
+    if not node_bin or not eval_script.is_file():
+        return {"skipped": True, "reason": "node_or_eval_script_missing"}
+
+    rev_map = {mid: ext_id for ext_id, mid in id_map.items()}
+    pos_records: list[dict] = []
+    with closing(connect(db_path, read_only=True)) as conn:
+        for q in dataset["queries"]:
+            items, _meta = retrieval.recall(
+                conn,
+                q["query"],
+                purpose="auto",
+                top_k=6,
+                budget=1200,
+                deadline=time.monotonic() + 5.0,
+                now=time.time(),
+                context={"zone": "global", "explicit": False, "mode": "active"},
+                allow_private=False,
+                embedder=embedder if level in ("L0", "L1", "L2") else None,
+                reranker=reranker if level in ("L0", "L1") else None,
+                model="0.6b" if level in ("L0", "L1") else None,
+                level=level if profile != "v2_safe" else None,
+                retrieval_profile=profile,
+                use_prewarm=False,
+            )
+            pos_records.append(
+                {
+                    "id": q["id"],
+                    "category": q["category"],
+                    "query": q["query"],
+                    "expected": list(q.get("expected") or q.get("expected_ids") or []),
+                    "level": level,
+                    "items": _annotate_items(items, rev_map),
+                }
+            )
+
+    payload_path = tmp_dir / "host_fpr_records.json"
+    payload_path.write_text(
+        json.dumps(pos_records + neg_records, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [node_bin, str(eval_script), str(payload_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"eval_host_fpr.mjs failed ({proc.returncode}): {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
 
 
 def _run_scale_benchmark(tmp_dir: Path, *, embedder, reranker) -> dict:
@@ -721,8 +914,16 @@ def main():
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "hardware": _hardware_info(),
             "mode": "full_dual_0.6b" if full_gpu else "fts_only",
+            "dataset": {
+                "name": dataset.get("name", "retrieval_eval"),
+                "corpus_size": len(dataset.get("corpus", [])),
+                "positive_queries": len(dataset.get("queries", [])),
+                "negative_queries": len(dataset.get("negative_queries", [])),
+                "notes": "c1_live enforces a top-3 delivery cap (min(3, top_k)) by design; Recall@6 therefore equals Recall@3 for L2/L0.",
+            },
             "group1_hardware": {},
             "group2_retrieval_ablation": {},
+            "group2_fpr_ablation": {},
             "group3_governance_matrix": {},
         }
 
@@ -783,7 +984,7 @@ def main():
             )
 
         try:
-            print("[4/4] Running Group 2 (Bilingual Retrieval Ablation) & Group 3 (Governance Matrix)...")
+            print("[4/4] Running Group 2 (Bilingual Retrieval + Hard-Negative FPR Ablation) & Group 3 (Governance Matrix)...")
             eval_db, id_map = _build_eval_db(tmp_dir, dataset, embedder=embedder)
             report["group2_retrieval_ablation"]["L3_fts5_only"] = _evaluate_config(
                 eval_db, id_map, dataset, level="L3", profile="v2_safe", embedder=None, reranker=None
@@ -796,6 +997,33 @@ def main():
                 report["group2_retrieval_ablation"]["L0_dual_0.6b_c1_full"] = _evaluate_config(
                     eval_db, id_map, dataset, level="L0", profile="c1_live", embedder=embedder, reranker=reranker
                 )
+
+            if dataset.get("negative_queries"):
+                l3_fpr, _ = _evaluate_negative_fpr(
+                    eval_db, id_map, dataset, level="L3", profile="v2_safe", embedder=None, reranker=None
+                )
+                report["group2_fpr_ablation"]["L3_fts5_only_backend"] = l3_fpr
+                if embedder is not None:
+                    l2_fpr, _ = _evaluate_negative_fpr(
+                        eval_db, id_map, dataset, level="L2", profile="c1_live", embedder=embedder, reranker=None
+                    )
+                    report["group2_fpr_ablation"]["L2_fts5_plus_embed_0.6b_backend"] = l2_fpr
+                if embedder is not None and reranker is not None:
+                    l0_fpr, l0_neg_records = _evaluate_negative_fpr(
+                        eval_db, id_map, dataset, level="L0", profile="c1_live", embedder=embedder, reranker=reranker
+                    )
+                    report["group2_fpr_ablation"]["L0_dual_0.6b_c1_backend"] = l0_fpr
+                    report["group2_fpr_ablation"]["L0_dual_0.6b_plus_host_auto_recall"] = _evaluate_host_fpr(
+                        eval_db,
+                        id_map,
+                        dataset,
+                        level="L0",
+                        profile="c1_live",
+                        embedder=embedder,
+                        reranker=reranker,
+                        neg_records=l0_neg_records,
+                        tmp_dir=tmp_dir,
+                    )
 
             report["group3_governance_matrix"] = _run_governance_matrix(tmp_dir)
         finally:

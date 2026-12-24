@@ -193,7 +193,9 @@ export function apply(ctx, rawConfig = {}) {
 
   if (typeof ctx.provide === 'function') {
     ctx.provide('dshAutoRecall', api);
-    void getWorker()?.syncPrivacy?.('*');
+    const w = getWorker();
+    void w?.syncPrivacy?.('*');
+    w?.refreshRuntime?.();
   }
   return api;
 }

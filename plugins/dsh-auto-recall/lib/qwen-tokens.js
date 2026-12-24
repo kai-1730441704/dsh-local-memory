@@ -3,7 +3,7 @@ export const { hasExactQwenTokenizer, estimateQwenTokensUpper, qwenUnitCount, MA
 
 export function estimateTokensFallback(text) {
   const raw = String(text ?? '');
-  if (raw.length > MAX_BPE_INPUT_UNITS || !raw.startsWith('[mood-state]') && !/^[\p{Script=Han}，。]+$/u.test(raw)) {
+  if (raw.length > MAX_BPE_INPUT_UNITS || !/^[\p{Script=Han}，。]+$/u.test(raw)) {
     return shared.estimateTokensFallback(raw);
   }
   const compact = raw.replace(/[A-Za-z]+/gu, 'A').replace(/\s/gu, '');

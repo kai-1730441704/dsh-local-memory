@@ -13,7 +13,7 @@ from ._contracts import owner_date_py
 
 VALID_LOOP_KINDS = frozenset({"br", "pr", "lf", "prospective"})
 PROMPT_INJECTION_RE = re.compile(
-    r"(?:^|[\s\n])(?:\[(?:system|assistant|tool|mood-state|recall)\]|<!--\s*dsh-memory:|"
+    r"(?:^|[\s\n])(?:\[(?:system|assistant|tool|recall)\]|<!--\s*dsh-memory:|"
     r"<\s*/?\s*(?:system|instruction|prompt|proactive)\b)",
     re.I,
 )

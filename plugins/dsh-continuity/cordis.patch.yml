@@ -1,0 +1,5 @@
+- insert:
+    - id: continuity
+      name: dsh-continuity
+      config:
+        mode: disabled

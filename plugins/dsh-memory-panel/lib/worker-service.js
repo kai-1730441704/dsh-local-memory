@@ -215,7 +215,12 @@ export function createWorkerService({
           || (params.binding_epoch != null && params.binding_epoch !== origin.binding_epoch)))) {
         return { ok: false, skipped: 'protected_view' };
       }
-      params = { ...params, ...origin };
+      if (exp.hasMood) {
+        const scoped = Object.fromEntries(Object.entries(origin).filter(([, value]) => value !== undefined));
+        params = { ...params, ...scoped };
+      } else {
+        params = { ...params, session_id: sid };
+      }
     }
     if (!snapshotWrites.has(method) && !NO_TRACE_BLOCKED_WORKER_METHODS.has(method)) {
       return worker.call(method, params, timeoutMs);

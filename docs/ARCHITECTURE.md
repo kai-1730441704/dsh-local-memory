@@ -1,92 +1,84 @@
 # Architecture (`dsh-local-memory`)
 
-`dsh-local-memory` is a local-first memory subsystem built for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) hosts. It combines two lightweight Cordis plugins (`dsh-auto-recall` and `dsh-memory-panel`) with a standalone SQLite + dual-0.6B Python NDJSON JSON-RPC worker (`runtime/sandbox_v2/worker_v2.py`).
+`dsh-local-memory` is a local-first personal memory and context-continuity subsystem built for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) hosts, covering both daily conversational companionship and engineering/work workflows. It combines three decoupled Cordis plugins (`dsh-memory-panel`, `dsh-auto-recall`, `dsh-continuity`) with a standalone SQLite WAL + dual-0.6B Python NDJSON JSON-RPC worker (`runtime/sandbox_v2/worker_v2.py`).
 
 ## 1. High-Level Topology
 
 ```
-┌────────────────────────────────────────────────────────────────────┐
-│ DSH Host (Node.js / Cordis)                                        │
-│                                                                    │
-│  ┌───────────────────────────┐   ┌──────────────────────────────┐  │
-│  │ plugins/dsh-auto-recall   │   │ plugins/dsh-memory-panel     │  │
-│  │ • agent/pre-step recall   │   │ • Worker lifecycle & IPC     │  │
-│  │ • dsh_memory_search tool  │◄─►│ • HTTP JSON-RPC + SSE events │  │
-│  │ • llm/stream adoption     │   │ • Host LLM reverse-RPC bridge│  │
-│  │ • Auth gate & Qwen BPE    │   │ • React 3-tab UI (client.js) │  │
-│  └───────────────────────────┘   └──────────────┬───────────────┘  │
-└─────────────────────────────────────────────────┼──────────────────┘
-                                                  │ NDJSON JSON-RPC 2.0 (stdio)
-                                                  ▼
-┌────────────────────────────────────────────────────────────────────┐
-│ Python Worker (runtime/sandbox_v2/worker_v2.py)                    │
-│                                                                    │
-│  • SQLite WAL store (mem_v2.sqlite, application_id = 0x44534D00)   │
-│  • Dual FTS5 (chunks_fts + clean_fts) + Float32 Vector Cache       │
-│  • Hot Markdown Layer (USER.md 8 KiB / MEMORY.md 17 KiB) + CAS     │
-│  • C1 Two-Route Retrieval + Supersession Links + Dense-Span Focus  │
-│  • Hyperbolic Decay + Cold Archive + 24h Contested Quarantine      │
-│  • Directed-Cascade Permanent Erasure + SHA-256 Tombstones         │
-│  • Anti-Hallucination Verbatim Grounding (cloud_schema.py)         │
-│  • ModelSupervisor (Win64 Job Object / POSIX PG + NVML Hysteresis) │
-└──────────────────┬───────────────────────────────┬─────────────────┘
-                   │ Loopback HTTP + Bearer        │ Loopback HTTP + Bearer
-                   ▼                               ▼
-     ┌───────────────────────────┐   ┌───────────────────────────────┐
-     │ llama-server (CUDA)       │   │ reranker_service.py (PyTorch) │
-     │ Qwen3-Embedding-0.6B      │   │ Qwen3-Reranker-0.6B (bf16)    │
-     │ Q8_0 GGUF · 1024-dim      │   │ 2-row lm_head + Packed SDPA   │
-     └───────────────────────────┘   └───────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ DSH Host (Node.js / Cordis)                                                  │
+│                                                                              │
+│  ┌─────────────────────────┐  ┌──────────────────────────┐  ┌──────────────┐ │
+│  │ plugins/dsh-auto-recall │  │ plugins/dsh-continuity   │  │ dsh-memory-  │ │
+│  │ • pre-step intent/plan  │  │ • compaction Loom (§ops) │  │ panel        │ │
+│  │ • dsh_memory_search tool│◄─┼─• KV-cache idle pruner   │◄─┼─• Worker IPC │ │
+│  │ • llm/stream adoption   │  │ • recovery capsule/fold  │  │ • HTTP + SSE │ │
+│  │ • Qwen3 BPE grading     │  │ • forget-epoch masking   │  │ • React UI   │ │
+│  └─────────────────────────┘  └────────────┬─────────────┘  └──────┬───────┘ │
+└────────────────────────────────────────────┼───────────────────────┼─────────┘
+                                             │  NDJSON JSON-RPC 2.0 (stdio)
+                                             ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Python Worker (runtime/sandbox_v2/worker_v2.py)                              │
+│                                                                              │
+│  • SQLite WAL store (mem_v2.sqlite, application_id = 0x44534D00)             │
+│  • Same-tx ShadowConnection Dual FTS5 (chunks_fts + clean_fts) + Vec Cache   │
+│  • Hot Markdown Layer (USER.md 8 KiB / MEMORY.md 17 KiB) + CAS + Rollback    │
+│  • Write Pipeline: 7-turn dual-track batching + auto 0.6B merge/supersession │
+│  • C1 Two-Route Retrieval + Supersession Links + Dense-Span Focus            │
+│  • Continuity RPCs: pre_compact_flush, sync_snapshot, fetch_enrichment       │
+│  • Hyperbolic Decay + Cold Archive + 24h Contested Quarantine                │
+│  • Directed-Cascade Permanent Erasure + SHA-256 Tombstones                   │
+│  • ModelSupervisor (Win64 Job Object / POSIX PG + NVML Hysteresis)           │
+└──────────────────┬───────────────────────────────────────┬───────────────────┘
+                   │ Loopback HTTP + Bearer                │ Loopback HTTP + Bearer
+                   ▼                                       ▼
+     ┌───────────────────────────┐           ┌────────────────────────────────┐
+     │ llama-server (CUDA)       │           │ reranker_service.py (PyTorch)  │
+     │ Qwen3-Embedding-0.6B      │           │ Qwen3-Reranker-0.6B (bf16)     │
+     │ Q8_0 GGUF · 1024-dim      │           │ 2-row lm_head + Packed SDPA    │
+     └───────────────────────────┘           └────────────────────────────────┘
 ```
 
 ## 2. Core Subsystems
 
-### 2.1 Storage & Schema (`schema.py`, `migrations/`)
+### 2.1 Storage, Shadow FTS & Hot-Layer Governance (`schema.py`, `hot.py`, `core/governance.py`)
 - **Single-file SQLite WAL store** (`PRAGMA synchronous=FULL`, `PRAGMA foreign_keys=ON`, `PRAGMA application_id=0x44534D00`, `meta.schema_version='5'`).
-- **Shadow commit hook (`ShadowConnection`)**: Dirty FTS5 markers (`cfts_dirty`) are flushed inside the same SQLite transaction before `commit()`, keeping `clean_fts` synchronized with live rows without asynchronous drift.
-- **Hot Markdown Layer (`hot.py`, `core/governance.py`)**:
-  - `USER.md` (8 KiB cap) and `MEMORY.md` (17 KiB cap) hold high-priority pinned context.
-  - Edits go through `hot.propose` -> `hot.apply` with SHA-256 optimistic concurrency (CAS), unified diff preview, byte-limit overflow flags, crash-safe write intents (`hot_write_intents`), and reversible `oplog.rollback`.
-  - **Correction Invariant**: Any edit or retirement that removes a `correction` rule or `〔教训·勿再犯〕` marker requires explicit `confirm_correction: true` confirmation; otherwise the transaction raises `correction_requires_confirm` and leaves files untouched.
+- **Shadow commit hook (`ShadowConnection`)**: Dirty FTS5 markers (`cfts_dirty`) flush inside the committing SQLite transaction before `commit()`, keeping `clean_fts` synchronized with live rows with zero async drift.
+- **Hot Markdown Layer (`USER.md` 8 KiB / `MEMORY.md` 17 KiB)**: Edits flow through `hot.propose` -> `hot.apply` with SHA-256 optimistic concurrency (CAS), unified diff preview, crash-recovery intents (`hot_write_intents`), explicit double-confirmation before removing any `correction` rule (`correction_requires_confirm`), and exact byte-level `oplog.rollback`.
 
-### 2.2 C1 Two-Route Retrieval & Evidence Grading (`c1.py`, `retrieval.py`, `evidence.js`)
-1. **Candidate generation**: Combines normalized FTS5 (`clean_fts`) and local dense vector cosine similarity (`local-0.6b-ctx-v1` / `local-0.6b-raw-v1`).
-2. **Supersession projection (`supersession_links`)**: When a new memory supersedes an older one, querying an obsolete identifier (e.g., an old tool or stack name) retrieves the **live successor** instead of resurrecting retired text.
-3. **Fragment stitching & `dense_span`**: Adjacent short chunks from the same section are stitched when a sentence or list was split, and `dense_span` sweeps query-term intervals to feed the highest-density window into the reranker.
-4. **Cross-encoder reranking (`reranker_service.py`)**: Scores the top candidate pool with `Qwen3-Reranker-0.6B` and fuses `rr` with base rank and hyperbolic retention strength.
-5. **Degradation ladder (`L0 -> L1 -> L2 -> L3`)**:
+### 2.2 Write-Path Pre-Storage Optimizations (`windows.py`, `cloud_schema.py`, `dynamics_engine.py`)
+1. **Dual-track windowing**: Ordinary conversational turns accumulate in `memory_windows` and flush in 7-turn batches (`window_distill`), reducing cloud LLM calls by **85.7%**. Explicit hard rules bypass batching and commit synchronously into `L_pinned` in ~50 ms.
+2. **Deterministic admission & anti-hallucination grounding**: Every candidate passes Pydantic contract validation and `cloud_schema.grounded` — rejecting negation flips, third-party preferences/reported speech, bare anaphora, fiction/roleplay framing, prompt injection, and credentials (`credentials.json`). Jokes auto-demote to `T0_1d` episodes; temporary requests cap at `T1_7d`.
+3. **Live 0.6B vector dedup & single-slot supersession (`merge_long_neighbors`)**: Outside the write RPC critical path, once local `Qwen3-Embedding-0.6B` vectors sync, high-cosine same-subject neighbors (`>= 0.86`) are evaluated for compatible near-duplication (`long_near_duplicate`) or structured single-slot replacement (`single_slot_conflict`), automatically retiring stale `L_long` rows and projecting `supersession_links`.
+4. **Tier caps & cold archive**: `T0_1d` enforces a daily admission cap (`25/day`); expired entries sweep into `cold_archive` + `cold_fts` where deadline-bounded searches can reactivate them on confirmed hits.
+
+### 2.3 C1 Two-Route Retrieval & Host Evidence Grading (`c1.py`, `retrieval.py`, `dsh-auto-recall/`)
+1. **Candidate generation**: Combines normalized FTS5 (`clean_fts`) and local dense vector cosine similarity (`local-0.6b-ctx-v1` / `local-0.6b-raw-v1`), projecting `supersession_links` so queries for obsolete terms surface the **live successor**.
+2. **Fragment stitching & `dense_span`**: Adjacent short chunks from the same section stitch cleanly; `dense_span` extracts the highest query-density window for cross-encoding.
+3. **Pruned-head packed-SDPA reranking (`reranker_service.py`)**: Drops 151,934 unused vocabulary rows from `lm_head` (retaining `[no, yes]`) and packs variable-length docs into block-diagonal causal SDPA batches (`<= 512` tokens).
+4. **Degradation ladder (`L0 -> L1 -> L2 -> L3`)**:
    - `L0`: Full dual-0.6B (`Embedding + Reranker`, 10-doc / 384-token auto budget).
-   - `L1`: EWMA latency hysteresis (>220 ms -> narrows to 8-doc / 320-token).
-   - `L2`: Reranker shed or unavailable (Embedding + FTS5 with strict degraded admission).
-   - `L3`: Pure CPU / SQLite FTS5 mode (requires strict literal identifier hits under `c1_live`, or standard BM25/fusion under `v2_safe`).
-6. **Host-side Evidence Grading (`dsh-auto-recall/evidence.js`)**: Grades surviving items into Tier A (direct injection), Tier B (supporting context), and Tier C (compact index pointers) within an exact Qwen3 BPE token budget.
+   - `L1`: EWMA latency hysteresis (`> 220 ms` narrows to 8-doc / 320-token).
+   - `L2`: Reranker shed or unavailable (Embedding + FTS5 with strict `degraded_admit`).
+   - `L3`: Pure CPU / SQLite FTS5 mode.
+5. **Host planning & grading (`conversation.js`, `evidence.js`)**: Filters casual chitchat/fiction turns before hitting the worker, then grades surviving candidates into Tier A/B/C within an exact Qwen3 BPE token budget, reducing 60-case hard-negative FPR from `95.0%` (`L3`) to `5.0%`.
 
-### 2.3 Stream-Aware Adoption & Privacy TOCTOU Defense (`adoption.js`, `auth-gate.js`, `privacy_guard.py`)
-- **Deferred confirmation**: `recall.query` returns a signed `confirmation_id` and `binding` (`session_id`, `turnId`, `requestId`, `authVersion`, `forgetEpoch`, `contentHash`).
-- **Stream observation**: `dsh-auto-recall` wraps `llm/stream` in RAM only. If a turn is aborted, errors out, or produces no visible output, `recall.confirm` is never sent, preventing unrendered injections from artificially reinforcing memory half-life.
-- **Stale tool output scrubbing**: Prior `dsh_memory_search` tool results whose `forgetEpoch` or privacy policy changed are scrubbed to `[memory result expired]` before the next prompt step.
-- **Snapshot consistency during inference**: `worker/dispatch.py` releases the dispatch lock during GPU inference so reads do not block writes, then verifies `forgetEpoch`, `index_generation`, and `privacy` policy before returning; if any changed, it either retries once or returns `recall_state: "stale"`.
+### 2.4 Evidence-Grounded Compaction Continuity & KV-Cache Pruning (`plugins/dsh-continuity/`)
+- **Independent local SQLite WAL store** (`application_id = 0x44534300`, schema migrations in `src/migrations/`) with deferred zero-write private/no-trace readers and atomic promotion backups.
+- **Pre-compaction flush & recovery capsule (`checkpoint.js`, `capsule.js`, `worker_client.js`)**: Monitors routed context pressure thresholds (`soft`/`hard`/overflow), flushes rolling state (`focus`, `cwd`, `paths`, `todos`, `constraints`, `commitments`) to `worker_v2.py` (`continuity.pre_compact_flush` / `sync_snapshot` / `fetch_enrichment`), and renders a bounded recovery capsule (`<!-- dsh-memory:continuity-restore -->`) after compaction, restart, or fork.
+- **Dual-mode Work Fold (`buildWorkFold`)**: Keeps `cwd`, active `paths`, and open `todos` inside a 4-hour TTL `【工作折页】` section projected only for work-relevant turns, preventing engineering paths from leaking into casual conversation.
+- **Compaction Loom (`compaction.js`, `journal.js`, `evidence.js`)**: Intercepts DSH `llm/stream` compaction prompts and replaces verbose handoff templates with bounded structured summaries (`【此刻】/【延续】/【近事】`). Every carried item requires an atomic `§ops:` edit (`add`/`upd`/`drop`) grounded against HMAC-attested real user turns (`evidence_meta_json`), bounded to 7-day freshness and max 2 carry generations (`↻0→↻2`), with mid-stream fail-closed revocation (`BlockAssembler`).
+- **KV-Cache-Aware Idle Tool Pruner (`pruner.js`, `cache-audit.js`)**: Measures reclaimable `tool/result` residue (>8 KiB) and compares prefix cache refill cost against discounted future read savings (`worthPruning`) before invoking `toolResultPruner.pruneSession` via `agent.runMaintenance`.
 
-### 2.4 Memory Dynamics, Cold Archive & 24h Quarantine (`dynamics_engine.py`)
-- **Retention tiers**: `T0_1d`, `T1_7d`, `T2_14d`, `L_long`, `L_pinned`.
-- **Hyperbolic strength decay**: `1 / (1 + elapsed_days / half_life_days)`. Confirmed recalls and explicit references reinforce half-life (bounded by daily/session caps).
-- **Cold archive (`cold_archive` + `cold_fts`)**: Expired or evicted entries move to a separate FTS5-indexed archive queried with a strict SQLite progress-handler deadline (`timeout_ms`). Confirmed hits enqueue async reactivation back into `T1_7d`.
-- **24-hour contested quarantine**: When a user explicitly denies a recently recalled auto-memory, it enters `quarantine_state='contested'` immediately (hiding it from recall while preserving a 24-hour user restore window in the panel before automatic retirement). Protected `correction`/`boundary`/`L_pinned` entries are immune to automatic quarantine.
+### 2.5 Cross-Plugin Stream Adoption & Forget-Epoch Privacy Cascade (`adoption.js`, `governance.js`, `forgetting.py`, `privacy.js`)
+- **Stream-aware adoption**: `dsh-auto-recall` observes `llm/stream` in RAM and sends `recall.confirm` only when output completes visibly. Aborted or errored streams never reinforce memory half-life.
+- **Directed-cascade permanent erasure**: `memory.forget` purges all SQLite/FTS/vector/archive/queue state, records **SHA-256-only tombstones**, optimizes FTS5 inverted lists, and increments `forgetEpoch`.
+- **3-plugin revocation cascade**: `dsh-memory-panel/lib/governance.js` broadcasts `forgetEpoch` transitions automatically to both:
+  - `dsh-auto-recall`: invalidates in-flight claims and scrubs stale `dsh_memory_search` tool outputs to `[memory result expired]`;
+  - `dsh-continuity`: stages atomic `pendingForgets` + `forgetFloors`, invalidates pre-forget checkpoints, preserves `tool-call`/`tool-result` wire pairing (`repairToolPairing`), and masks stale compacted summaries with `[早期对话摘要已因遗忘操作隐藏，请以当前对话和最新记忆库为准]`.
 
-### 2.5 Directed-Cascade Permanent Erasure (`forgetting.py`)
-- `memory.forget` executes a bounded directed cascade across `memories`, `chunks`, `chunks_fts`, `clean_fts`, `vectors`, `edges`, `cold_archive`, `cold_fts`, `prospective_loops`, `llm_task_queue`, and `retrieval_dependencies`.
-- Every deleted identifier and normalized body is written to `forget_tombstones` **strictly as a SHA-256 digest** — zero plaintext survives on disk.
-- `forgetEpoch` is incremented and broadcast via `memory.forgotten` to invalidate in-flight prewarm caches and host confirmations, and FTS5 indexes run `'optimize'` to purge deleted inverted-list segments.
-- Subsequent ingestion attempts matching a tombstone digest are rejected (`permanently_forgotten`), preventing resurrection.
-
-### 2.6 Anti-Hallucination Window Distillation (`windows.py`, `cloud_schema.py`, `llm_queue.py`)
-- Conversation turns are buffered in `memory_windows` and distilled asynchronously via a reverse-RPC cloud LLM bridge (`host.llm_complete`) when enabled.
-- Every proposed memory must pass strict Pydantic schema validation **and** deterministic verbatim grounding (`cloud_schema.grounded`):
-  - `evidence_quote` must appear verbatim inside the referenced user turn.
-  - Negation markers, quantifiers/numbers (`quantities.py`), dates/paths, speaker roles, and non-generic subject labels must stay consistent between quote and distilled body.
-  - Third-party reported speech, fiction/roleplay frames, prompt-injection payloads, and credentials (`credentials.json`) are deterministically rejected before touching SQLite.
-
-## 3. Known Limitations & Boundaries
-- **Primary GPU platform**: Subprocess lifetime isolation uses Win64 Job Objects on Windows and process groups (`start_new_session=True`) on POSIX. The `llama-server` auto-launcher is verified on Windows + NVIDIA CUDA 12; Linux/macOS users can run CPU-only `L3` mode out of the box or supply a matching local `llama-server` binary.
-- **Language heuristics**: Deterministic negation, denial, date anchoring, and reported-speech regexes are strongest on Chinese and mixed ZH/EN technical prose; pure English/other-language nuances rely more heavily on the neural models and LLM distillation prompt.
-- **Single-node local scope**: Designed for single-user local workspaces (1k–50k memories) via SQLite WAL + in-memory Float32 vector matrix scan — not a distributed multi-tenant vector database.
+## 3. Scope & Architectural Boundaries
+- **Single-node local architecture**: Built for single-user DSH workspaces (1k–50k memories) with SQLite WAL and in-memory Float32 vector scan rather than distributed multi-tenant vector clusters.
+- **GPU platform validation**: Process isolation covers Win64 Job Objects (Windows) and POSIX process groups (Linux/macOS); automated CUDA `llama-server` supervision is validated on Windows + CUDA 12/13, while Linux/macOS run CPU `L3` out of the box or with a user-supplied POSIX `llama-server`.
+- **Bilingual heuristic profile**: Deterministic negation, denial, date anchoring, and compaction Loom guards are tuned primarily for Chinese and bilingual ZH/EN dialogue, complemented by neural 0.6B retrieval for cross-lingual and English queries.

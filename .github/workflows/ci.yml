@@ -30,8 +30,15 @@ jobs:
           DSH_MEM_NO_PREWARM: "1"
         run: python -m pytest tests/py -v
 
-      - name: Run Node plugin test suite
-        run: node --test tests/js/*.test.mjs
+      - name: Run Node plugin test suites (panel, auto-recall, continuity)
+        run: node --test tests/js/*.test.mjs plugins/dsh-continuity/test/*.test.mjs
 
-      - name: Run CPU-only FTS5 & 30-case governance benchmark
-        run: python benchmarks/run_benchmarks.py --fts-only --output /tmp/dsh-mem-ci-bench.json
+      - name: Run full-stack real-process E2E suite (3 plugins + worker_v2, CPU / L3 mode)
+        env:
+          DSH_MEM_NO_PREWARM: "1"
+        run: node --test tests/e2e/*.test.mjs
+
+      - name: Run CPU-only FTS5, write-pipeline & 30-case governance benchmarks
+        run: |
+          python benchmarks/run_benchmarks.py --fts-only --output /tmp/dsh-mem-ci-bench.json
+          python benchmarks/run_write_pipeline.py --fts-only --output /tmp/dsh-mem-ci-write.json

@@ -1,72 +1,2206 @@
 {
-  "name": "dsh-local-memory-synthetic-retrieval-v1",
-  "description": "Public, 100% synthetic bilingual (ZH/EN) retrieval & supersession benchmark with hard distractors, cross-lingual queries, long notes, and rule updates.",
+  "name": "dsh-local-memory-synthetic-retrieval-v2",
+  "description": "Public, 100% synthetic bilingual (ZH/EN) retrieval, supersession, and hard-negative FPR benchmark (200 memories, 60 positive queries, 60 no-recall hard negatives).",
   "corpus": [
-    {"id": "M01", "kind": "preference", "zone": "work", "subject": "PostgreSQL Migration Tool", "body": "In backend services, prefer Alembic with autogenerate disabled for schema migrations so every SQL diff is reviewed manually."},
-    {"id": "M02", "kind": "fact", "zone": "work", "subject": "PostgreSQL Connection Pool", "body": "Production API workers cap asyncpg pool size at 16 connections per instance with a 30-second idle recycle."},
-    {"id": "M03", "kind": "howto", "zone": "work", "subject": "Docker Build Cache Strategy", "body": "Pin apt and pip install layers before copying source code and mount BuildKit cache=type=cache on /root/.cache/pip to cut CI rebuilds from 9m to 70s."},
-    {"id": "M04", "kind": "fact", "zone": "work", "subject": "Redis Eviction Policy", "body": "Session cache cluster runs Redis 7.4 with maxmemory-policy allkeys-lru and AOF disabled because sessions can be reconstructed."},
-    {"id": "M05", "kind": "fact", "zone": "work", "subject": "Redis Rate Limiter Cluster", "body": "API rate limiting runs on a separate Redis instance with volatile-ttl policy and 15-minute sliding windows."},
-    {"id": "M06", "kind": "preference", "zone": "daily", "subject": "Morning Beverage Preference", "body": "早上习惯喝手冲耶加雪菲黑咖啡，不加糖不加奶，冲煮水温控制在 91 摄氏度。"},
-    {"id": "M07", "kind": "fact", "zone": "daily", "subject": "Afternoon Tea Habit", "body": "下午三点后不再喝咖啡，改喝冷泡乌龙茶或者白开水，避免晚上失眠。"},
-    {"id": "M08", "kind": "fact", "zone": "work", "subject": "Legacy Monitoring Stack (Superseded)", "body": "旧版监控告警使用 Graphite 搭配 StatsD 上报指标，默认采样间隔 60 秒。", "superseded_by": "M09", "old_identifier": "Graphite"},
-    {"id": "M09", "kind": "correction", "zone": "work", "subject": "Active Telemetry Standard", "body": "监控告警已从 Graphite 全面迁至 OpenTelemetry Collector + Prometheus + Grafana，指标抓取周期改为 15 秒，不再维护旧脚本。"},
-    {"id": "M10", "kind": "fact", "zone": "work", "subject": "Legacy JS Bundler (Superseded)", "body": "前端插件构建脚本早期采用 Webpack 5 打包，单次构建需要 18 秒。", "superseded_by": "M11", "old_identifier": "Webpack 5"},
-    {"id": "M11", "kind": "correction", "zone": "work", "subject": "Current Plugin Bundler Rule", "body": "前端单文件插件构建已彻底弃用 Webpack 5，统一改用 esbuild 输出独立 CJS 产物并限制外部依赖白名单。"},
-    {"id": "M12", "kind": "howto", "zone": "work", "subject": "SQLite WAL Concurrency Guide", "body": "Enable PRAGMA journal_mode=WAL, synchronous=NORMAL, and busy_timeout=5000. Separate short write transactions with BEGIN IMMEDIATE so concurrent readers never hit SQLITE_BUSY during checkpointing. Avoid keeping long read snapshots open across minutes or the WAL file grows unbounded."},
-    {"id": "M13", "kind": "fact", "zone": "work", "subject": "SQLite Backup Procedure", "body": "Nightly snapshots run VACUUM INTO to a timestamped sibling file followed by PRAGMA quick_check before uploading compressed archives."},
-    {"id": "M14", "kind": "preference", "zone": "work", "subject": "Code Review Checklist", "body": "代码评审优先看三个点：并发锁顺序是否一致、失败路径是否清理临时文件、错误信息是否泄露环境变量或秘钥。"},
-    {"id": "M15", "kind": "fact", "zone": "daily", "subject": "Mechanical Keyboard Setup", "body": "日常主力键盘是 75% 配列铝坨坨搭配提前段落轴，键帽换成低饱和度灰白配色，办公时开启静音垫。"},
-    {"id": "M16", "kind": "fact", "zone": "daily", "subject": "Monitor Ergonomics", "body": "桌面主屏为 27 寸 4K 144Hz IPS 显示器，Windows 缩放 150%，晚间自动切换到暖色护眼模式。"},
-    {"id": "M17", "kind": "episode", "zone": "work", "subject": "Staging Outage Postmortem 2026-08", "body": "2026年8月测试环境故障复盘：背景批量任务在磁盘剩余空间低于 5% 时仍持续写临时排序文件，导致 SQLite 写入报错。后来增加了磁盘余量预检（低于 2 GB 自动暂停后台压缩任务）并把临时目录迁到独立分区。"},
-    {"id": "M18", "kind": "episode", "zone": "work", "subject": "GPU OOM Incident Notes", "body": "长文本批量重排时若未做分桶打包，PyTorch SDPA 会按最长样本零填充整个批次导致显存瞬时飙升 3.2 GB；开启 512 token 块对角打包并设置显存低于 2.5 GB 滞回卸载后，峰值显存回落到可控区间。"},
-    {"id": "M19", "kind": "boundary", "zone": "global", "subject": "Credential Redaction Redline", "body": "严禁将任何 API Key、Bearer Token、私钥或个人邮箱明文写入日志、测试快照或公开仓库，发现即自动脱敏拦截。"},
-    {"id": "M20", "kind": "preference", "zone": "global", "subject": "Response Conciseness Rule", "body": "技术排障回答先给结论和根因，再列具体文件路径与最小复现命令，不要先铺垫大段客套话。"},
-    {"id": "M21", "kind": "fact", "zone": "work", "subject": "CI Matrix Policy", "body": "GitHub Actions CI runs Ubuntu 24.04 with Python 3.13 and Node 22 in CPU-only FTS5 mode, executing unit tests and static privacy scans on every pull request."},
-    {"id": "M22", "kind": "fact", "zone": "work", "subject": "Release Tagging Convention", "body": "使用语义化版本号 vMAJOR.MINOR.PATCH，正式打 tag 前必须先通过全量回归、密钥扫描以及空库冷启动冒烟。"},
-    {"id": "M23", "kind": "howto", "zone": "work", "subject": "Long Deployment Runbook", "body": "服务上线标准流程涵盖多个阶段。阶段一为依赖锁定与构建检查，核对 package-lock 与 requirements 哈希一致，确认构建机时钟同步。阶段二为灰度节点预热，先导入 5% 内部流量观察错误率、延迟分位和内存曲线，持续观察十五分钟无异常再扩大比例。阶段三为蓝绿切换，注意只有当健康探针 /healthz 连续 3 次返回 200 且数据库连接池预热完毕，才把入口网关权重切到新集群；若 P95 延迟超过 450ms 或 5xx 比例高于 0.2%，必须立即执行 scripts/rollback_blue_green.py --target=prev 回切旧集群并冻结自动发布流水线。阶段四为事后归档与指标记录，整理变更单、导出核心延迟图表并更新值班交接文档。"},
-    {"id": "M24", "kind": "fact", "zone": "daily", "subject": "Running Schedule", "body": "每周二、四、六傍晚去河滨步道慢跑 5 公里，配速维持在 6 分 10 秒左右，雨天改在室内跳绳 20 分钟。"},
-    {"id": "M25", "kind": "fact", "zone": "daily", "subject": "Dietary Allergy Note", "body": "对芒果和生的西红柿轻微过敏，点餐和推荐食谱时需要主动避开这两样食材。"},
-    {"id": "M26", "kind": "fact", "zone": "daily", "subject": "Travel Packing Checklist", "body": "短途出差固定随身带 65W 氮化镓多口充电器、2 米编织 Type-C 线、降噪耳机和折叠伞。"},
-    {"id": "M27", "kind": "relation", "zone": "work", "subject": "Design Review Partner", "body": "前端视觉规范和无障碍键盘导航通常请同事 Lin 协助走查，后端存储引擎变更由架构组 Chen 复核。"},
-    {"id": "M28", "kind": "fact", "zone": "work", "subject": "Rust CLI Toolchain", "body": "内部日志解析小工具用 Rust 1.85 编写，使用 clap v4 解析参数、rayon 做并行行扫描，编译选项开启 LTO=thin。"},
-    {"id": "M29", "kind": "fact", "zone": "work", "subject": "Nginx Reverse Proxy Timeouts", "body": "SSE 事件流接口在 Nginx 反代层必须关闭 proxy_buffering off 并将 proxy_read_timeout 调至 3600s，否则每分钟会被网关误断连。"},
-    {"id": "M30", "kind": "fact", "zone": "work", "subject": "HTTP API Retry Rules", "body": "客户端调用上游接口仅对 429、502、503、504 做指数退避重试，最多 3 次且附带随机抖动；对 400 和 401 绝不重试。"},
-    {"id": "M31", "kind": "preference", "zone": "daily", "subject": "Reading & Note Format", "body": "技术书摘按“核心论点 + 反例边界 + 可落地检查项”三段式写进本地 Markdown 笔记，单篇不超过 800 字。"},
-    {"id": "M32", "kind": "fact", "zone": "work", "subject": "TLS Certificate Renewal", "body": "内部测试域名证书通过 Caddy 自动续期，到期前 30 天触发 ACME HTTP-01 验证，失败时发邮件通知运维值班组。"},
-    {"id": "M33", "kind": "fact", "zone": "work", "subject": "Python Packaging Standard", "body": "所有新建 Python 工具包使用 pyproject.toml 声明元数据，依赖版本只锁主版本下界，测试用 pytest 统一执行。"},
-    {"id": "M34", "kind": "fact", "zone": "daily", "subject": "Cat Care Routine", "body": "家里的橘猫叫橘子，每天早晚各喂 40 克低敏猫粮，饮水机滤芯每月 1 号定期更换一次。"},
-    {"id": "M35", "kind": "fact", "zone": "work", "subject": "Local Port Allocation Map", "body": "本地开发端口约定：前端开发服务 5173、后端 API 8080、本地重排服务使用随机回环端口并通过环境变量注入。"},
-    {"id": "M36", "kind": "howto", "zone": "work", "subject": "Git Rebase Workflow", "body": "功能分支合并到 main 前先在本地执行 git fetch && git rebase origin/main 保持提交线整洁，禁止在已推送的共享分支上强推。"},
-    {"id": "M37", "kind": "fact", "zone": "work", "subject": "Legacy IPC Header Format (Superseded)", "body": "旧版内部接口采用静态 X-Legacy-Header 固定头部校验，每季度手工轮换一次。", "superseded_by": "M38", "old_identifier": "X-Legacy-Header"},
-    {"id": "M38", "kind": "correction", "zone": "work", "subject": "Current Local IPC Auth Rule", "body": "本地回环服务已淘汰静态 X-Legacy-Header，改为每次子进程启动时生成 256-bit 随机一次性校验串并仅通过内存环境变量传递。"},
-    {"id": "M39", "kind": "fact", "zone": "daily", "subject": "Home NAS Backup Rule", "body": "家庭 NAS 照片库采用 3-2-1 备份策略：本地 RAID1 存一份、移动硬盘月度冷备一份、加密后同步对象存储一份。"},
-    {"id": "M40", "kind": "fact", "zone": "work", "subject": "Structured Logging Schema", "body": "服务端日志统一输出单行 JSON，必含 ts、level、component、request_id、latency_ms 五个字段，禁止打印未脱敏请求体。"}
+    {
+      "id": "M01",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "PostgreSQL Migration Tool",
+      "body": "In backend services, prefer Alembic with autogenerate disabled for schema migrations so every SQL diff is reviewed manually."
+    },
+    {
+      "id": "M02",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "PostgreSQL Connection Pool",
+      "body": "Production API workers cap asyncpg pool size at 16 connections per instance with a 30-second idle recycle."
+    },
+    {
+      "id": "M03",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Docker Build Cache Strategy",
+      "body": "Pin apt and pip install layers before copying source code and mount BuildKit cache=type=cache on /root/.cache/pip to cut CI rebuilds from 9m to 70s."
+    },
+    {
+      "id": "M04",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Redis Session Cache Cluster",
+      "body": "Session cache cluster runs Redis 7.4 with maxmemory-policy allkeys-lru and AOF disabled because sessions can be reconstructed."
+    },
+    {
+      "id": "M05",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Redis Rate Limiter Cluster",
+      "body": "API rate limiting runs on a separate Redis instance with volatile-ttl policy and 15-minute sliding windows."
+    },
+    {
+      "id": "M06",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Morning Beverage Preference",
+      "body": "早上习惯喝手冲耶加雪菲黑咖啡，不加糖不加奶，冲煮水温控制在 91 摄氏度。"
+    },
+    {
+      "id": "M07",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Afternoon Tea Habit",
+      "body": "下午三点后不再喝咖啡，改喝冷泡乌龙茶或者白开水，避免晚上失眠。"
+    },
+    {
+      "id": "M08",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy Monitoring Stack (Superseded)",
+      "body": "旧版监控告警使用 Graphite 搭配 StatsD 上报指标，默认采样间隔 60 秒。",
+      "superseded_by": "M09",
+      "old_identifier": "Graphite"
+    },
+    {
+      "id": "M09",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Active Telemetry Standard",
+      "body": "监控告警已从 Graphite 全面迁至 OpenTelemetry Collector + Prometheus + Grafana，指标抓取周期改为 15 秒，不再维护旧脚本。"
+    },
+    {
+      "id": "M10",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy JS Bundler (Superseded)",
+      "body": "前端插件构建脚本早期采用 Webpack 5 打包，单次构建需要 18 秒。",
+      "superseded_by": "M11",
+      "old_identifier": "Webpack 5"
+    },
+    {
+      "id": "M11",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Current Plugin Bundler Rule",
+      "body": "前端单文件插件构建已彻底弃用 Webpack 5，统一改用 esbuild 输出独立 CJS 产物并限制外部依赖白名单。"
+    },
+    {
+      "id": "M12",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "SQLite WAL Concurrency Guide",
+      "body": "Enable PRAGMA journal_mode=WAL, synchronous=NORMAL, and busy_timeout=5000. Separate short write transactions with BEGIN IMMEDIATE so concurrent readers never hit SQLITE_BUSY during checkpointing. Avoid keeping long read snapshots open across minutes or the WAL file grows unbounded."
+    },
+    {
+      "id": "M13",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "SQLite Backup Procedure",
+      "body": "Nightly snapshots run VACUUM INTO to a timestamped sibling file followed by PRAGMA quick_check before uploading compressed archives."
+    },
+    {
+      "id": "M14",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Code Review Checklist",
+      "body": "代码评审优先看三个点：并发锁顺序是否一致、失败路径是否清理临时文件、错误信息是否泄露环境变量或敏感路径。"
+    },
+    {
+      "id": "M15",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Mechanical Keyboard Setup",
+      "body": "日常主力键盘是 75% 配列铝坨坨搭配提前段落轴，键帽换成低饱和度灰白配色，办公时开启静音垫。"
+    },
+    {
+      "id": "M16",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Monitor Ergonomics",
+      "body": "桌面主屏为 27 寸 4K 144Hz IPS 显示器，Windows 缩放 150%，晚间自动切换到暖色护眼模式。"
+    },
+    {
+      "id": "M17",
+      "kind": "episode",
+      "zone": "work",
+      "subject": "Staging Outage Postmortem 2026-08",
+      "body": "2026年8月测试环境故障复盘：背景批量任务在磁盘剩余空间低于 5% 时仍持续写临时排序文件，导致 SQLite 写入报错。后来增加了磁盘余量预检（低于 2 GB 自动暂停后台压缩任务）并把临时目录迁到独立分区。"
+    },
+    {
+      "id": "M18",
+      "kind": "episode",
+      "zone": "work",
+      "subject": "GPU OOM Incident Notes",
+      "body": "长文本批量重排时若未做分桶打包，PyTorch SDPA 会按最长样本零填充整个批次导致显存瞬时飙升 3.2 GB；开启 512 token 块对角打包并设置显存低于 2.5 GB 滞回卸载后，峰值显存回落到可控区间。"
+    },
+    {
+      "id": "M19",
+      "kind": "boundary",
+      "zone": "global",
+      "subject": "Release Hygiene Redline",
+      "body": "严禁将任何个人邮箱、本机用户目录、测试日志或临时数据库文件提交进公开仓库，发布前必须先跑自动化卫生审计。"
+    },
+    {
+      "id": "M20",
+      "kind": "preference",
+      "zone": "global",
+      "subject": "Response Conciseness Rule",
+      "body": "技术排障回答先给结论和根因，再列具体文件路径与最小复现命令，不要先铺垫大段客套话。"
+    },
+    {
+      "id": "M21",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "CI Matrix Policy",
+      "body": "GitHub Actions CI runs Ubuntu 24.04 with Python 3.13 and Node 22 in CPU-only FTS5 mode, executing unit tests and static privacy scans on every pull request."
+    },
+    {
+      "id": "M22",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Release Tagging Convention",
+      "body": "使用语义化版本号 vMAJOR.MINOR.PATCH，正式打 tag 前必须先通过全量回归、扫描审计以及空库冷启动冒烟。"
+    },
+    {
+      "id": "M23",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Long Deployment Runbook",
+      "body": "服务上线标准流程涵盖多个阶段。阶段一为依赖锁定与构建检查，核对 package-lock 与 requirements 哈希一致，确认构建机时钟同步。阶段二为灰度节点预热，先导入 5% 内部流量观察错误率、延迟分位和内存曲线，持续观察十五分钟无异常再扩大比例。阶段三为蓝绿切换，注意只有当健康探针 /healthz 连续 3 次返回 200 且数据库连接池预热完毕，才把入口网关权重切到新集群；若 P95 延迟超过 450ms 或 5xx 比例高于 0.2%，必须立即执行 scripts/rollback_blue_green.py --target=prev 回切旧集群并冻结自动发布流水线。阶段四为事后归档与指标记录，整理变更单、导出核心延迟图表并更新值班交接文档。"
+    },
+    {
+      "id": "M24",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Running Schedule",
+      "body": "每周二、四、六傍晚去河滨步道慢跑 5 公里，配速维持在 6 分 10 秒左右，雨天改在室内跳绳 20 分钟。"
+    },
+    {
+      "id": "M25",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Dietary Allergy Note",
+      "body": "对芒果和生的西红柿轻微过敏，点餐和推荐食谱时需要主动避开这两样食材。"
+    },
+    {
+      "id": "M26",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Travel Packing Checklist",
+      "body": "短途出差固定随身带 65W 氮化镓多口充电器、2 米编织 Type-C 线、降噪耳机和折叠伞。"
+    },
+    {
+      "id": "M27",
+      "kind": "relation",
+      "zone": "work",
+      "subject": "Design Review Partner",
+      "body": "前端视觉规范和无障碍键盘导航通常请同事 Lin 协助走查，后端存储引擎变更由架构组 Chen 复核。"
+    },
+    {
+      "id": "M28",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Rust CLI Toolchain",
+      "body": "内部日志解析小工具用 Rust 1.85 编写，使用 clap v4 解析参数、rayon 做并行行扫描，编译选项开启 LTO=thin。"
+    },
+    {
+      "id": "M29",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Nginx Reverse Proxy Timeouts",
+      "body": "SSE 事件流接口在 Nginx 反代层必须关闭 proxy_buffering off 并将 proxy_read_timeout 调至 3600s，否则每分钟会被网关误断连。"
+    },
+    {
+      "id": "M30",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "HTTP API Retry Rules",
+      "body": "客户端调用上游接口仅对 429、502、503、504 做指数退避重试，最多 3 次且附带随机抖动；对 400 和 401 绝不重试。"
+    },
+    {
+      "id": "M31",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Reading & Note Format",
+      "body": "技术书摘按“核心论点 + 反例边界 + 可落地检查项”三段式写进本地 Markdown 笔记，单篇不超过 800 字。"
+    },
+    {
+      "id": "M32",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "TLS Certificate Renewal",
+      "body": "内部测试域名证书通过 Caddy 自动续期，到期前 30 天触发 ACME HTTP-01 验证，失败时发邮件通知运维值班组。"
+    },
+    {
+      "id": "M33",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Python Packaging Standard",
+      "body": "所有新建 Python 工具包使用 pyproject.toml 声明元数据，依赖版本只锁主版本下界，测试用 pytest 统一执行。"
+    },
+    {
+      "id": "M34",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Cat Care Routine",
+      "body": "家里的橘猫叫橘子，每天早晚各喂 40 克低敏猫粮，饮水机滤芯每月 1 号定期更换一次。"
+    },
+    {
+      "id": "M35",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Local Port Allocation Map",
+      "body": "本地开发端口约定：前端开发服务 5173、后端 API 8080、本地重排服务使用随机回环端口并通过环境变量注入。"
+    },
+    {
+      "id": "M36",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Git Rebase Workflow",
+      "body": "功能分支合并到 main 前先在本地执行 git fetch && git rebase origin/main 保持提交线整洁，禁止在已推送的共享分支上强推。"
+    },
+    {
+      "id": "M37",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy IPC Header Format (Superseded)",
+      "body": "旧版内部接口采用静态 X-Legacy-Header 固定头部校验，每季度手工轮换一次。",
+      "superseded_by": "M38",
+      "old_identifier": "X-Legacy-Header"
+    },
+    {
+      "id": "M38",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Current Local IPC Auth Rule",
+      "body": "本地回环服务已淘汰静态 X-Legacy-Header，改为每次子进程启动时生成 256-bit 随机一次性校验串并仅通过内存环境变量传递。"
+    },
+    {
+      "id": "M39",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Home NAS Backup Rule",
+      "body": "家庭 NAS 照片库采用 3-2-1 备份策略：本地 RAID1 存一份、移动硬盘月度冷备一份、加密后同步对象存储一份。"
+    },
+    {
+      "id": "M40",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Structured Logging Schema",
+      "body": "服务端日志统一输出单行 JSON，必含 ts、level、component、request_id、latency_ms 五个字段，禁止打印未脱敏请求体。"
+    },
+    {
+      "id": "M41",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy Linter Flake8 (Superseded)",
+      "body": "Python 代码静态检查以前组合使用 flake8、isort 和 black 三个独立工具。",
+      "superseded_by": "M42",
+      "old_identifier": "flake8"
+    },
+    {
+      "id": "M42",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Active Python Linter Standard",
+      "body": "Python 格式化与检查已淘汰 flake8/isort/black 组合，统一改用 ruff check 与 ruff format，行宽上限 110。"
+    },
+    {
+      "id": "M43",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy Queue RabbitMQ (Superseded)",
+      "body": "异步事件总线早期部署在 RabbitMQ 3.11 集群上，使用 topic exchange 分发任务。",
+      "superseded_by": "M44",
+      "old_identifier": "RabbitMQ"
+    },
+    {
+      "id": "M44",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Active Event Bus NATS",
+      "body": "异步事件总线已从 RabbitMQ 切换为 NATS JetStream，工作队列保留周期设为 72 小时并开启文件持久化。"
+    },
+    {
+      "id": "M45",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy Search Elastic 7 (Superseded)",
+      "body": "文档全文检索旧版依赖 Elasticsearch 7.17 单节点，常驻内存占用超过 4 GB。",
+      "superseded_by": "M46",
+      "old_identifier": "Elasticsearch 7.17"
+    },
+    {
+      "id": "M46",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Active Local Search Engine",
+      "body": "本地文档检索已下线 Elasticsearch 7.17，全面改用 SQLite FTS5 加本地双 0.6B 向量重排，无需独立 Java 进程。"
+    },
+    {
+      "id": "M47",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy VPN OpenVPN (Superseded)",
+      "body": "远程连回实验室主机过去使用 OpenVPN TCP 1194 端口，高丢包下延迟明显抖动。",
+      "superseded_by": "M48",
+      "old_identifier": "OpenVPN"
+    },
+    {
+      "id": "M48",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Active Remote Access WireGuard",
+      "body": "实验室远程访问已停用 OpenVPN，统一改用 WireGuard UDP 51820 端口并设置 PersistentKeepalive=25。"
+    },
+    {
+      "id": "M49",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Legacy CI Jenkins (Superseded)",
+      "body": "内部构建流水线早期挂在自建 Jenkins master 节点，插件升级频繁冲突。",
+      "superseded_by": "M50",
+      "old_identifier": "Jenkins"
+    },
+    {
+      "id": "M50",
+      "kind": "correction",
+      "zone": "work",
+      "subject": "Active CI Runner Standard",
+      "body": "构建流水线已从 Jenkins 全面迁至 GitHub Actions，所有工作流文件固定钉死 action 主版本号。"
+    },
+    {
+      "id": "M51",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Production Kubernetes Ingress",
+      "body": "Production Kubernetes cluster routes external HTTPS traffic through Envoy Gateway with strict TLS 1.3 cipher suites and 100 RPS per-IP rate limiting."
+    },
+    {
+      "id": "M52",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Staging Kubernetes Ingress",
+      "body": "Staging Kubernetes cluster uses Traefik v3 with self-signed internal certificates and IP allowlist restricted to the office WireGuard subnet 10.44.0.0/16."
+    },
+    {
+      "id": "M53",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Frontend Unit Test Runner",
+      "body": "Web UI component unit tests execute with Vitest and HappyDOM under Node 22, targeting sub-4-second watch re-runs."
+    },
+    {
+      "id": "M54",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Frontend E2E Browser Suite",
+      "body": "End-to-end browser checkout tests run in Playwright with Chromium headless and trace-on-first-retry enabled only in nightly CI."
+    },
+    {
+      "id": "M55",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Home Espresso Grinder Setting",
+      "body": "家里意式磨豆机（DF64 Gen2）配中深烘拼配豆时，刻度固定调在 14 格，18 克粉 28 秒萃取 36 克浓缩。"
+    },
+    {
+      "id": "M56",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Pour-Over Hand Grinder Setting",
+      "body": "手冲浅烘耶加雪菲用泰摩栗子 S3 手摇磨豆机，刻度调在 5.2 格，分三段注水总时长控制在 2 分 15 秒。"
+    },
+    {
+      "id": "M57",
+      "kind": "relation",
+      "zone": "work",
+      "subject": "Security Audit Contact",
+      "body": "发版前涉及鉴权、加密和沙箱边界的改动，必须找安全团队的 Zhou 做威胁建模签字。"
+    },
+    {
+      "id": "M58",
+      "kind": "relation",
+      "zone": "work",
+      "subject": "Database On-Call Contact",
+      "body": "线上慢查询和索引锁表应急排障优先联系 DBA 组的 Patel，备份恢复演练每月第二个周五执行。"
+    },
+    {
+      "id": "M59",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "CUDA OOM Recovery Playbook",
+      "body": "When PyTorch reports CUDA out of memory during inference, set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, cap batch width at 512 tokens, and fall back to CPU FTS5 if free VRAM stays below 2560 MiB for 20 seconds."
+    },
+    {
+      "id": "M60",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Windows Process Isolation Pattern",
+      "body": "On Windows, attach child inference servers to a Win32 Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so crashing parent processes never leave orphaned GPU workers."
+    },
+    {
+      "id": "M61",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Prometheus Cardinality Guard",
+      "body": "Never attach unbounded labels such as user_id, session_id, or raw URL paths to Prometheus counters; normalize route templates and keep per-metric series count under 5,000."
+    },
+    {
+      "id": "M62",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Zero-Plaintext Erasure Design",
+      "body": "永久遗忘操作删除正文、向量与倒排索引后，仅在 forget_tombstones 表中保存内容的 SHA-256 哈希摘要，既阻止重复入库又不留任何可读明文。"
+    },
+    {
+      "id": "M63",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Hot Layer Byte Budgets",
+      "body": "L0 热层 Markdown 注入文件有严格体积上限：USER.md 上限 8192 字节，MEMORY.md 上限 17408 字节，超出时面板弹窗会标红拦截。"
+    },
+    {
+      "id": "M64",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Sleep Hygiene Routine",
+      "body": "工作日晚上十一点半开启手机灰度模式并把设备放到客厅充电，卧室只放纸质书和机械闹钟。"
+    },
+    {
+      "id": "M65",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Long SQLite Migration SOP",
+      "body": "数据库结构演进必须遵守线性迁移原则，严禁跳过中间版本或直接手工改线上表结构。第一步在克隆的只读副本上执行完整性检查，确保外键约束与唯一索引无历史脏数据。第二步通过 VACUUM INTO 创建原子冷备份并记录文件 SHA-256 校验值，备份文件存放于同盘独立备份目录且保留至少七天。第三步开启 BEGIN IMMEDIATE 独占写事务并把 PRAGMA synchronous 设为 FULL，按版本号顺序执行 DDL 语句，注意每个迁移步骤必须以完整分号结尾且禁止夹带内部 COMMIT；如果迁移涉及 FTS5 虚拟表重建，必须在同一事务末尾触发 clean_fts 增量同步并运行 PRAGMA quick_check 验证，最后才递增 PRAGMA user_version 并写入新应用标识 0x44534D00。第四步在独立模拟进程中运行全量读写回归，若检测到任意外键违例（PRAGMA foreign_key_check 非空）立即回滚并恢复冷备文件，切勿在异常状态下重启常驻后台线程。"
+    },
+    {
+      "id": "M66",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Long Incident Triage Playbook",
+      "body": "收到生产告警后按四阶段闭环处置。第一阶段是 3 分钟快速定级：区分单机磁盘异常、上游第三方限流还是核心存储不可用，优先保障核心读写降级可用而非立刻盲目重启进程。第二阶段是保留现场：在执行任何修复命令前先采集堆栈快照、最近 500 行结构化 JSON 日志和数据库连接池占用统计，写入事件单附件目录以便复盘。第三阶段是止血恢复：如果是新版本发布引入回归，直接执行回切脚本恢复上一版本镜像；如果是缓存击穿引发数据库 CPU 打满，临时把上游限流阀值下调至 40% 并通过特征开关 flags.degrade_rerank=true 关闭高耗时重排链路，待数据库 QPS 回落至安全水位后再分批放开流量。第四阶段在故障解除后 48 小时内输出无指责复盘报告，明确根因、检测盲区与可自动化的防复发护栏。"
+    },
+    {
+      "id": "M67",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Long Linux Server Hardening Guide",
+      "body": "新购置的 Linux 云主机初始化遵循最小暴露原则。首先更新内核安全补丁并配置无人值守安全更新，关闭非必要的蓝牙、打印和 Avahi 广播服务。其次加固 SSH 入口：禁用 root 账号直登，只允许 ed25519 公钥认证，并将默认端口迁移至 2222 配合 fail2ban 限制十分钟内连续失败超过 5 次的来源 IP 封禁一小时。防火墙层使用 nftables 默认丢弃入站流量，仅放行 443 HTTPS、51820 WireGuard UDP 以及回环网卡 lo，内部数据库与本地推理端口严格绑定 127.0.0.1 绝不监听 0.0.0.0。磁盘方面为 /var/log 与临时目录配置独立配额防止日志暴涨塞满根分区，同时开启 journald SystemMaxUse=512M 并在每周日凌晨自动清理超过 30 天的归档日志。"
+    },
+    {
+      "id": "M68",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Long Performance Profiling Notes",
+      "body": "排查本地推理与检索服务尾延迟抖动时，不要只看平均值，必须拆解 P50、P95 和 P99 分位。首先关闭后台定时索引回填观察空载基线，确认 SQLite 读锁是否被长时间未提交的写事务阻塞；如果读查询出现间歇性 500ms 毛刺，优先检查 WAL 文件大小是否超过 64 MB 导致被动 checkpoint 卡顿。其次检查 GPU 侧：利用 NVML 采样空闲显存并核对 PyTorch SDPA 是否触发了回退到 math kernel 的非对齐掩码，批次打包长度一旦超过 512 token 且未启用块对角掩码，注意力矩阵计算量会呈平方级飙升。最后在 Node.js IPC 侧打开事件循环延迟直方图（monitorEventLoopDelay），确认大块 JSON 序列化或同步文件读取没有阻塞主线程超过 16ms。"
+    },
+    {
+      "id": "M69",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Long Cross-Platform Build Checklist",
+      "body": "维护同时面向 Windows 与 Linux 的 Node + Python 混合工具链时，有几类高频跨平台坑必须提前规避。路径拼接全部走 pathlib.Path 或 node:path，绝不手工拼接反斜杠，且在写入 SQLite 或 JSON 清单前统一规范化为 POSIX 正斜杠。文件锁方面 Windows 使用 msvcrt.locking，POSIX 使用 fcntl.flock，并且测试清理临时目录前务必通过 contextlib.closing 显式关闭所有 SQLite 连接句柄，否则 Windows 会抛出 WinError 32 占用异常。子进程编码强制注入 PYTHONUTF8=1 避免 Windows GBK 控制台把中文 JSON 截断乱码；打包前端单文件产物时把 esbuild 输出封装为经典脚本格式并在 node:vm 沙箱中验证无裸 ES import 后再提交。"
+    },
+    {
+      "id": "M70",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Worker Error Code Table",
+      "body": "JSON-RPC Worker 自定义错误码约定：-32001 表示任务拒收或目标不存在，-32002 表示隐私/权限拦截，-32003 表示 index_generation 过期，-32005 表示数据库忙或队列满。"
+    },
+    {
+      "id": "M071",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Go HTTP Server Timeouts",
+      "body": "All internal Go microservices configure ReadHeaderTimeout=5s, ReadTimeout=15s, WriteTimeout=30s, and IdleTimeout=120s on http.Server."
+    },
+    {
+      "id": "M072",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "TypeScript Strict Config",
+      "body": "Enable strict, noUncheckedIndexedAccess, and exactOptionalPropertyTypes in tsconfig.json for shared library packages."
+    },
+    {
+      "id": "M073",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "S3 Lifecycle Policy",
+      "body": "Build artifacts bucket transitions objects to Glacier Instant Retrieval after 30 days and expires incomplete multipart uploads after 3 days."
+    },
+    {
+      "id": "M074",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Terminal Multiplexer",
+      "body": "Linux 开发机默认用 tmux 搭配 Ctrl-a 前缀键，开启鼠标滚动和 50000 行历史缓冲区。"
+    },
+    {
+      "id": "M075",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "DNS Internal Resolver",
+      "body": "Private VPC DNS resolves *.internal.lab via CoreDNS forwarding rules with a 60-second negative cache TTL."
+    },
+    {
+      "id": "M076",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Git Bisect Shortcut",
+      "body": "Use git bisect run pytest tests/unit/test_parser.py to automatically isolate regression commits in under two minutes."
+    },
+    {
+      "id": "M077",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "GraphQL Depth Limit",
+      "body": "Public GraphQL endpoint rejects queries deeper than 7 nesting levels or exceeding complexity score 250."
+    },
+    {
+      "id": "M078",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "ClickHouse Retention",
+      "body": "Analytics ClickHouse cluster partitions event tables by toYYYYMM(ts) with a 180-day TTL dropping cold partitions automatically."
+    },
+    {
+      "id": "M079",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "DuckDB Parquet Inspection",
+      "body": "Inspect large local Parquet dumps directly via duckdb -c \"SELECT count(*), min(ts), max(ts) FROM 'events/*.parquet'\" without loading into RAM."
+    },
+    {
+      "id": "M080",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Kafka Consumer Group Config",
+      "body": "Order processing consumers use cooperative-sticky partition assignment with max.poll.interval.ms=300000 and manual offset commits."
+    },
+    {
+      "id": "M081",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Commit Message Format",
+      "body": "仓库提交信息遵循 Conventional Commits（feat/fix/refactor/docs/test/chore），首行不超过 72 字符。"
+    },
+    {
+      "id": "M082",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Node Heap Limit",
+      "body": "Large monorepo builds set NODE_OPTIONS=--max-old-space-size=6144 in CI to avoid V8 mark-sweep OOM crashes."
+    },
+    {
+      "id": "M083",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Python Virtualenv Hygiene",
+      "body": "Keep one project-local .venv per repository using python -m venv .venv and never install dev tools into system Python."
+    },
+    {
+      "id": "M084",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "TLS HSTS Header",
+      "body": "Edge reverse proxy emits Strict-Transport-Security: max-age=31536000; includeSubDomains on all HTTPS responses."
+    },
+    {
+      "id": "M085",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Feature Flag Cleanup",
+      "body": "Temporary rollout flags must include an owner and removal date in flags.yaml and be deleted within 30 days after 100% rollout."
+    },
+    {
+      "id": "M086",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "SQLite Explain Query Plan",
+      "body": "Run EXPLAIN QUERY PLAN before shipping new SQLite queries to confirm every hot lookup hits a covering index without TEMP B-TREE."
+    },
+    {
+      "id": "M087",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Protobuf Wire Compatibility",
+      "body": "Never reuse deleted protobuf field numbers; mark retired tags with reserved statements so old clients decode safely."
+    },
+    {
+      "id": "M088",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "WebSocket Heartbeat",
+      "body": "Browser WebSocket clients send ping frames every 25 seconds and reconnect with capped exponential backoff up to 30 seconds."
+    },
+    {
+      "id": "M089",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "IDE Font Choice",
+      "body": "编辑器等宽字体使用 JetBrains Mono 14px，行高 1.5，关闭花哨连字以便一眼区分 != 与 !==。"
+    },
+    {
+      "id": "M090",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "CDN Cache Busting",
+      "body": "Static frontend bundles embed an 8-char content hash in filenames and serve with Cache-Control: public, max-age=31536000, immutable."
+    },
+    {
+      "id": "M091",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Curl Timing Breakdown",
+      "body": "Diagnose slow HTTP endpoints using curl -w 'dns:%{time_namelookup} tls:%{time_appconnect} ttfb:%{time_starttransfer} total:%{time_total}\\n' -o /dev/null -s."
+    },
+    {
+      "id": "M092",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Cron Timezone Rule",
+      "body": "All scheduled batch jobs on production servers declare CRON_TZ=UTC explicitly so daylight saving shifts never double-fire tasks."
+    },
+    {
+      "id": "M093",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Image Optimization Pipeline",
+      "body": "Documentation screenshots are compressed to WebP quality 82 and capped at 1600px width to keep Git history lightweight."
+    },
+    {
+      "id": "M094",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Memory Leak Snapshot",
+      "body": "Investigate Node.js heap growth by capturing two V8 heap snapshots 10 minutes apart and comparing retained object deltas in DevTools."
+    },
+    {
+      "id": "M095",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "PostgreSQL Vacuum Cost",
+      "body": "High-churn queue tables override autovacuum_vacuum_scale_factor=0.02 and autovacuum_analyze_scale_factor=0.01."
+    },
+    {
+      "id": "M096",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Linux File Descriptors",
+      "body": "Systemd service units for proxy daemons set LimitNOFILE=65536 so concurrent SSE streams never exhaust descriptors."
+    },
+    {
+      "id": "M097",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Diagram Tooling",
+      "body": "架构图优先用 Mermaid 文本写在 Markdown 里，方便 diff 评审，不再提交难以维护的二进制画图文件。"
+    },
+    {
+      "id": "M098",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "OpenAPI Validation",
+      "body": "API gateway validates incoming JSON payloads against the bundled OpenAPI 3.1 schema before forwarding to backend handlers."
+    },
+    {
+      "id": "M099",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Windows Symbolic Link Check",
+      "body": "Recursive directory scanners skip NTFS junctions and symlinks explicitly to avoid circular traversal or escaping workspace roots."
+    },
+    {
+      "id": "M100",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "SBOM Generation",
+      "body": "Release pipelines generate CycloneDX SBOM files for both npm and pip dependency trees and attach them to GitHub Releases."
+    },
+    {
+      "id": "M101",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Desk Chair Ergonomics",
+      "body": "人体工学椅腰托调到第三档，坐垫深度留两指空隙，每工作 50 分钟站立拉伸 5 分钟。"
+    },
+    {
+      "id": "M102",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Podcast Queue",
+      "body": "通勤和散步时主要听系统工程、数据库内核和科技史类播客，倍速设为 1.25x。"
+    },
+    {
+      "id": "M103",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Plant Watering Schedule",
+      "body": "阳台上的龟背竹和虎皮兰每周日早上检查盆土干湿度，表层干透再浇透水，冬天减半。"
+    },
+    {
+      "id": "M104",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Bicycle Maintenance",
+      "body": "公路车每骑行 300 公里清洗链条并重新上干性链条油，出发前胎压打到 85 PSI。"
+    },
+    {
+      "id": "M105",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Cooking Oil Choice",
+      "body": "家里炒菜主力用压榨菜籽油，凉拌和低温煎蛋用特级初榨橄榄油。"
+    },
+    {
+      "id": "M106",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Water Filter Replacement",
+      "body": "厨房厨下净水器 RO 反渗透膜每两年换一次，前置活性炭滤芯每 6 个月更换。"
+    },
+    {
+      "id": "M107",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Glasses Prescription Backup",
+      "body": "备用眼镜放在书房抽屉左上角，验光单扫描件归档在家庭 NAS 的文档目录。"
+    },
+    {
+      "id": "M108",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Music Focus Playlist",
+      "body": "深度写代码时只听纯器乐环境音或低频白噪音，不听带中文歌词的曲目以免分散注意力。"
+    },
+    {
+      "id": "M109",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Power Strip Surge Guard",
+      "body": "主力台式机和显示器接在带过载保护和防雷模块的独立插排上，不与大功率取暖器共用插座。"
+    },
+    {
+      "id": "M110",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Laptop Battery Charge Cap",
+      "body": "笔记本长期插电办公时在固件里开启 80% 充电上限，出差前一天临时切回 100%。"
+    },
+    {
+      "id": "M111",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Rate Limit Headers",
+      "body": "Public REST endpoints return X-RateLimit-Limit, X-RateLimit-Remaining, and Retry-After headers on 429 responses."
+    },
+    {
+      "id": "M112",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Deterministic Test Seeds",
+      "body": "Randomized property tests log their PRNG seed on failure and accept TEST_SEED env var for exact local reproduction."
+    },
+    {
+      "id": "M113",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Container Non-Root User",
+      "body": "Production Dockerfiles create an unprivileged app user (UID 10001) and run with read-only root filesystem where possible."
+    },
+    {
+      "id": "M114",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "SQLite Journal Mode Check",
+      "body": "Startup health checks verify PRAGMA journal_mode returns wal and refuse to mount databases stored on SMB/NFS network shares."
+    },
+    {
+      "id": "M115",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Error Message Design",
+      "body": "报错信息必须包含失败动作、关键上下文和下一步排查提示，禁止只抛一句泛泛的 Unknown error。"
+    },
+    {
+      "id": "M116",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "gRPC Deadline Propagation",
+      "body": "Internal gRPC clients always set explicit context deadlines (default 2s) and never issue unbounded RPC calls."
+    },
+    {
+      "id": "M117",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Benchmark Warmup Rule",
+      "body": "GPU and JIT microbenchmarks discard at least 5 warmup iterations and call torch.cuda.synchronize() before reading perf_counter."
+    },
+    {
+      "id": "M118",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Backup Restore Drill",
+      "body": "Quarterly disaster recovery drills restore the latest encrypted backup into an isolated sandbox VM and verify row counts."
+    },
+    {
+      "id": "M119",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "CSV Export Encoding",
+      "body": "User-facing CSV exports prepend UTF-8 BOM (\\ufeff) so spreadsheet apps on Windows open CJK headers without garbled text."
+    },
+    {
+      "id": "M120",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Diff Minimalism",
+      "body": "Keep pull requests focused under 400 net lines; split mechanical renames and formatting fixes into separate commits."
+    },
+    {
+      "id": "M121",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Audit Log Immutability",
+      "body": "Security audit events write append-only JSON records shipped off-host within 10 seconds to a write-once object bucket."
+    },
+    {
+      "id": "M122",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Memory Allocator Tuning",
+      "body": "High-throughput Rust services link jemalloc on Linux to reduce allocator fragmentation across long-lived async tasks."
+    },
+    {
+      "id": "M123",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "CLI Help Output",
+      "body": "所有命令行工具必须支持 --help 和 --json 输出模式，方便脚本组合与人工排查。"
+    },
+    {
+      "id": "M124",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Browser CSP Policy",
+      "body": "Web dashboard serves Content-Security-Policy blocking inline eval and restricting script-src to self."
+    },
+    {
+      "id": "M125",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Flamegraph Capture",
+      "body": "Generate Python CPU flamegraphs locally using py-spy record -o profile.svg --pid <PID> --duration 30 without restarting the worker."
+    },
+    {
+      "id": "M126",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Time Sync Monitoring",
+      "body": "Host monitoring alerts whenever chrony clock offset exceeds 50 milliseconds against upstream NTP peers."
+    },
+    {
+      "id": "M127",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Zero-Downtime Schema Drop",
+      "body": "Drop obsolete database columns in two releases: first stop reading/writing in code, then execute ALTER TABLE DROP COLUMN in the next release."
+    },
+    {
+      "id": "M128",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Timezone Display",
+      "body": "后台日志和数据库统一存 UTC 时间戳，前端界面按用户本地时区格式化并标明偏移量。"
+    },
+    {
+      "id": "M129",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Multipart Upload Limit",
+      "body": "HTTP reverse proxy caps client_max_body_size at 25 MB for document uploads and streams directly to temp storage."
+    },
+    {
+      "id": "M130",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Deadlock Debugging",
+      "body": "When suspecting a Python thread lock inversion, send SIGUSR1 or invoke faulthandler.dump_traceback() to inspect all thread stacks."
+    },
+    {
+      "id": "M131",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Air Purifier Filter",
+      "body": "客厅空气净化器滤网在 PM2.5 提示寿命低于 10% 时更换，春秋换季多开睡眠档。"
+    },
+    {
+      "id": "M132",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Notebook Paper Spec",
+      "body": "手写草图喜欢用 A5 点阵活页本搭配 0.5mm 黑色中性笔，不习惯横线太密的笔记本。"
+    },
+    {
+      "id": "M133",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Car Tire Pressure Check",
+      "body": "汽车四季胎冷胎胎压维持在 2.4 bar，换季降温超过 10 度时顺手复测一次。"
+    },
+    {
+      "id": "M134",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Dental Checkup Reminder",
+      "body": "每年春天和秋天各预约一次常规洗牙与口腔检查，牙刷刷头每三个月换新。"
+    },
+    {
+      "id": "M135",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Tea Water Temperature",
+      "body": "泡绿茶水温降到 80–85 度再冲，乌龙和岩茶用 95 度以上沸水快出汤。"
+    },
+    {
+      "id": "M136",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Home Router WiFi Channel",
+      "body": "家里 5GHz Wi-Fi 固定在 149 信道、80MHz 频宽，避开邻居路由器拥挤的低频段。"
+    },
+    {
+      "id": "M137",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Smart Plug Schedule",
+      "body": "书桌氛围灯和加湿器接在定时插座上，晚上十一点半自动断电。"
+    },
+    {
+      "id": "M138",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Headphone Ear Pads",
+      "body": "头戴降噪耳机蛋白皮耳罩每一年半换一对原厂替换垫，佩戴舒适度明显更好。"
+    },
+    {
+      "id": "M139",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Luggage Tag Rule",
+      "body": "托运行李箱挂牌只写姓名缩写和备用联系邮箱，不把家庭详细住址印在外面。"
+    },
+    {
+      "id": "M140",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Passport Renewal Lead",
+      "body": "出境证件有效期少于 8 个月时提前启动换发流程，避免临近行程被航司卡六个月红线。"
+    },
+    {
+      "id": "M141",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "SQLite Page Size",
+      "body": "New SQLite analytics databases initialize with PRAGMA page_size=8192 and mmap_size=268435456 for sequential scan throughput."
+    },
+    {
+      "id": "M142",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Regex ReDoS Prevention",
+      "body": "Avoid nested quantifiers like (.+)+ in untrusted input parsers; bound repetitions explicitly and test pathological 10k-char strings."
+    },
+    {
+      "id": "M143",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Python Type Checking",
+      "body": "Core domain modules pass mypy --strict or pyright basic checks on public function signatures."
+    },
+    {
+      "id": "M144",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "HTTP Keep-Alive Pool",
+      "body": "Local loopback IPC reuses persistent HTTP/1.1 connections with TCP_NODELAY enabled to cut per-call handshake overhead below 0.3ms."
+    },
+    {
+      "id": "M145",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Alert Fatigue Rule",
+      "body": "只有需要人工在 15 分钟内介入的问题才发即时告警，其余非紧急异常汇总到每日巡检简报。"
+    },
+    {
+      "id": "M146",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Vector Normalization Invariant",
+      "body": "Store L2-normalized Float32 embeddings so runtime cosine similarity reduces to a single BLAS matrix-vector dot product."
+    },
+    {
+      "id": "M147",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Dependency Audit Cadence",
+      "body": "Run npm audit --omit=dev and pip-audit monthly and patch high/critical CVEs within 7 days."
+    },
+    {
+      "id": "M148",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Graceful Shutdown Timeout",
+      "body": "Backend workers handle SIGTERM by stopping new request intake, draining inflight writes within 10s, and running WAL truncate checkpoint."
+    },
+    {
+      "id": "M149",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "JSON Canonical Encoding",
+      "body": "Hash-verified payloads serialize with sort_keys=True, separators=(',',':'), ensure_ascii=False, and allow_nan=False."
+    },
+    {
+      "id": "M150",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Documentation Ownership",
+      "body": "改动公开配置项、CLI 参数或 HTTP 路径的 PR 必须同步更新 README 与 examples，否则不允许合并。"
+    },
+    {
+      "id": "M151",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "SSD Over-Provisioning",
+      "body": "Development NVMe drives keep at least 15% free space to preserve sustained random write performance and wear leveling."
+    },
+    {
+      "id": "M152",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Docker Multi-Stage Slim",
+      "body": "Copy only compiled artifacts or wheel packages into distroless/slim runtime images so final container size stays under 180 MB."
+    },
+    {
+      "id": "M153",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Idempotency Keys",
+      "body": "External webhook receivers persist processed event IDs for 72 hours to guarantee at-most-once side effects on retries."
+    },
+    {
+      "id": "M154",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "UTF-8 Surrogate Guard",
+      "body": "JSON-RPC input validators reject NUL bytes and unpaired UTF-16 surrogates (U+D800..U+DFFF) with -32602 Invalid Params."
+    },
+    {
+      "id": "M155",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Test Isolation Rule",
+      "body": "单元测试严禁读写用户真实主目录，所有文件系统与数据库状态必须在临时目录中创建并在退出时清空。"
+    },
+    {
+      "id": "M156",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "GPU Driver Pinning",
+      "body": "Workstation GPU drivers update only to Studio/LTS branches after verifying PyTorch CUDA compatibility."
+    },
+    {
+      "id": "M157",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Log Rotation Policy",
+      "body": "Rotate application text logs daily with gzip compression, retaining 14 files and capping total directory usage at 1 GB."
+    },
+    {
+      "id": "M158",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Pagination Cursor Rule",
+      "body": "List APIs over growing tables use keyset pagination (created_at, id) instead of large OFFSET queries."
+    },
+    {
+      "id": "M159",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Circuit Breaker Threshold",
+      "body": "Upstream cloud bridges open a 60-second circuit breaker after 3 consecutive transient outages to avoid hammering rate-limited APIs."
+    },
+    {
+      "id": "M160",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Feature Scope Discipline",
+      "body": "新功能先做最小端到端闭环并用真实数据量测收益，不为假想的未来需求提前堆抽象层。"
+    },
+    {
+      "id": "M161",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Indoor Humidity Target",
+      "body": "书房冬季使用加湿器维持 45%–55% 相对湿度，减少静电对电子设备和喉咙的影响。"
+    },
+    {
+      "id": "M162",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Desk Cable Management",
+      "body": "桌下理线槽把电源适配器与弱电 USB/网线分侧固定，减少桌面杂乱与信号干扰。"
+    },
+    {
+      "id": "M163",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Grocery Delivery Window",
+      "body": "生鲜买菜习惯预约周末上午九点到十点配送，收货后立刻分装冷冻。"
+    },
+    {
+      "id": "M164",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Hiking Gear Storage",
+      "body": "冲锋衣和登山鞋每次徒步回来通风阴干后收纳，冲锋衣每洗两次补喷一次 DWR 防泼水剂。"
+    },
+    {
+      "id": "M165",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Book Lending Tracker",
+      "body": "借给朋友的纸质书在本地清单里记下书名、借出日期和归还时间，免得回头忘掉。"
+    },
+    {
+      "id": "M166",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Flight Seat Choice",
+      "body": "三小时以内短途航班优先选过道座位方便起身，红眼长途航班选靠窗方便靠睡。"
+    },
+    {
+      "id": "M167",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Camera Sensor Cleaning",
+      "body": "微单相机换镜头时镜头口朝下并避开风沙环境，每半年用气吹清理一次 CMOS 灰尘。"
+    },
+    {
+      "id": "M168",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Emergency Flashlight Check",
+      "body": "家里玄关应急手电筒和充电宝每季度初检查一次电量并补满。"
+    },
+    {
+      "id": "M169",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Breakfast Weekend",
+      "body": "周末早餐喜欢自己煎全麦吐司配水波蛋和牛油果，再冲一壶手冲咖啡。"
+    },
+    {
+      "id": "M170",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Laundry Delicate Rule",
+      "body": "羊毛衫和美利奴打底衫装洗衣袋用冷水羊毛档清洗，平铺晾干防止变形。"
+    },
+    {
+      "id": "M171",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "TLS 1.3 Early Data",
+      "body": "0-RTT early data is disabled on state-mutating POST endpoints to prevent replay attacks."
+    },
+    {
+      "id": "M172",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "SQLite Vacuum Schedule",
+      "body": "Run incremental vacuum or periodic offline VACUUM only when freelist_count exceeds 20% of total pages."
+    },
+    {
+      "id": "M173",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Subprocess Env Hygiene",
+      "body": "Strip unrelated proxy variables (HTTP_PROXY/HTTPS_PROXY) before contacting 127.0.0.1 loopback model servers."
+    },
+    {
+      "id": "M174",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "BPE Budget Margin",
+      "body": "Reserve a 10% token safety margin when packing recalled evidence snippets into prompt budgets."
+    },
+    {
+      "id": "M175",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Schema Naming Style",
+      "body": "SQLite 表名和列名统一用小写 snake_case，JSON 外部 DTO 保持与既有插件协议一致。"
+    },
+    {
+      "id": "M176",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Concurrent Write Lock",
+      "body": "Cross-process SQLite maintenance acquires an advisory lockfile before opening write transactions to prevent lock thrashing."
+    },
+    {
+      "id": "M177",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Pytest Parallel Safety",
+      "body": "Use pytest tmp_path fixtures instead of shared hardcoded temp filenames so tests can run concurrently without collisions."
+    },
+    {
+      "id": "M178",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "SSE Keepalive Ping",
+      "body": "Server-Sent Events streams emit comment heartbeat lines (: ping) every 20 seconds so idle proxies keep connections open."
+    },
+    {
+      "id": "M179",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Markdown Table Excerpt",
+      "body": "When excerpting long Markdown tables, always retain the header row and alignment divider alongside the highest-scoring data row."
+    },
+    {
+      "id": "M180",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Zero-Magic Defaults",
+      "body": "默认配置必须安全保守（私有模式不外发、只读回退不崩溃），高级功能通过显式开关开启。"
+    },
+    {
+      "id": "M181",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Benchmark Reproducibility",
+      "body": "Every benchmark report records OS, CPU count, GPU model, CUDA/PyTorch versions, and UTC timestamp alongside raw latency percentiles."
+    },
+    {
+      "id": "M182",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Atomic File Replace",
+      "body": "Write config or mirror files to a same-directory temp file, flush + fsync, then call os.replace() so crashes never produce half-written JSON."
+    },
+    {
+      "id": "M183",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "FTS5 Prefix Queries",
+      "body": "Clean FTS5 virtual tables use ASCII tokenization over CJK bigrams and normalized identifiers for deterministic recall speed."
+    },
+    {
+      "id": "M184",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Memory Tier Eviction",
+      "body": "Temporary T0_1d and T1_7d tiers enforce per-tier capacity limits by evicting the lowest hyperbolic strength rows to cold_archive."
+    },
+    {
+      "id": "M185",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Changelog Style",
+      "body": "每个 Release 按 Added / Changed / Fixed / Security 四栏写简明变更说明，标注是否包含破坏性变更。"
+    },
+    {
+      "id": "M186",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Reranker Margin Temperature",
+      "body": "Sigmoid probability mapping scales raw yes-no logit margins by temperature T=2.5 to avoid saturation near 0 or 1."
+    },
+    {
+      "id": "M187",
+      "kind": "howto",
+      "zone": "work",
+      "subject": "Static Secret Scanning",
+      "body": "Run gitleaks detect --no-git in pre-release scripts to verify no high-entropy credentials slipped into fixtures or examples."
+    },
+    {
+      "id": "M188",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Cold Archive Timeout",
+      "body": "Cold FTS5 searches attach sqlite3.set_progress_handler to abort cleanly if lookup exceeds the configured millisecond budget."
+    },
+    {
+      "id": "M189",
+      "kind": "fact",
+      "zone": "work",
+      "subject": "Model Manifest Integrity",
+      "body": "Before spawning local model binaries, verify every required weight and DLL against manifest.sha256.json."
+    },
+    {
+      "id": "M190",
+      "kind": "preference",
+      "zone": "work",
+      "subject": "Honest Benchmark Reporting",
+      "body": "基准文档必须同时列出测试集规模、合成数据局限、冷启动耗时与失败边界，避免只挑最好看的数据展示。"
+    },
+    {
+      "id": "M191",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Standing Desk Presets",
+      "body": "升降桌记忆档位 1 为坐姿 73cm，档位 2 为站姿 108cm，下午犯困时切站姿半小时。"
+    },
+    {
+      "id": "M192",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Monitor Arm Tension",
+      "body": "气压显示器支架承重调节在更换新屏幕后重新校准阻尼，确保悬停不点头。"
+    },
+    {
+      "id": "M193",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Movie Subtitle Style",
+      "body": "看外语电影和纪录片习惯开双语字幕，字体偏小半透明放在黑边区域。"
+    },
+    {
+      "id": "M194",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Kitchen Knife Care",
+      "body": "主厨刀每两周用 1000/3000 目双面磨刀石修锋一次，用完手洗擦干不进洗碗机。"
+    },
+    {
+      "id": "M195",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Router Firmware Update",
+      "body": "家庭主路由与 AP 固件每季度检查一次安全更新，升级前先导出配置备份。"
+    },
+    {
+      "id": "M196",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Weather App Widget",
+      "body": "手机桌面只保留降水雷达和体感温度小组件，出门前看一眼是否需要带折叠伞。"
+    },
+    {
+      "id": "M197",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Backup Battery Test",
+      "body": "UPS 不间断电源每半年拔电实测一次切换是否正常，铅酸电池满三年提前更换。"
+    },
+    {
+      "id": "M198",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Gym Shoe Rotation",
+      "body": "慢跑鞋两双轮换穿让中底泡棉回弹，累计跑满 600 公里后降级为日常通勤鞋。"
+    },
+    {
+      "id": "M199",
+      "kind": "preference",
+      "zone": "daily",
+      "subject": "Board Game Night",
+      "body": "和朋友周末聚会偏爱德式策略桌游和合作解谜类，不太喜欢纯靠运气撕逼的派对游戏。"
+    },
+    {
+      "id": "M200",
+      "kind": "fact",
+      "zone": "daily",
+      "subject": "Tax Receipt Folder",
+      "body": "年度可抵扣发票与体检报销凭证按月份归类存进电子文件夹，次年三月统一核对。"
+    }
   ],
   "queries": [
-    {"id": "Q01", "category": "semantic_paraphrase", "query": "下午困了想提神，但怕晚上睡不着该喝什么？", "expected": ["M07"], "notes": "Semantic paraphrase (no literal '乌龙茶'/'三点')"},
-    {"id": "Q02", "category": "semantic_paraphrase", "query": "点外卖要帮我避开哪些容易过敏的东西？", "expected": ["M25"], "notes": "Dietary allergy semantic query"},
-    {"id": "Q03", "category": "cross_lingual", "query": "为什么后端的 SSE 推送每隔一分钟就会断掉？", "expected": ["M29"], "notes": "ZH query -> Nginx proxy_buffering / proxy_read_timeout"},
-    {"id": "Q04", "category": "cross_lingual", "query": "Docker CI 构建太慢了怎么利用缓存提速？", "expected": ["M03"], "notes": "ZH query -> EN Docker BuildKit cache note"},
-    {"id": "Q05", "category": "cross_lingual", "query": "如何避免并发写 SQLite 时出现锁冲突和 WAL 无限膨胀？", "expected": ["M12"], "notes": "ZH query -> EN SQLite WAL concurrency guide"},
-    {"id": "Q06", "category": "hard_distractor", "query": "负责 API 限流的那套 Redis 用的是什么淘汰策略？", "expected": ["M05"], "notes": "Must distinguish M05 (rate limiter Redis) from M04 (session cache Redis)"},
-    {"id": "Q07", "category": "hard_distractor", "query": "存用户登录会话的 Redis 为什么关了 AOF？", "expected": ["M04"], "notes": "Must distinguish M04 from M05"},
-    {"id": "Q08", "category": "hard_distractor", "query": "数据库表结构迁移评审时 Alembic 怎么配置？", "expected": ["M01"], "notes": "Must distinguish M01 (PostgreSQL migration) from M02 (PostgreSQL pool)"},
-    {"id": "Q09", "category": "supersession", "query": "我们现在的 Graphite 监控采集间隔是多少？", "expected": ["M09"], "notes": "Obsolete identifier 'Graphite' must resurrect live successor M09"},
-    {"id": "Q10", "category": "supersession", "query": "前端插件现在还是用 Webpack 5 打包吗？", "expected": ["M11"], "notes": "Obsolete identifier 'Webpack 5' must resurrect live successor M11"},
-    {"id": "Q11", "category": "supersession", "query": "本地回环接口还要传 X-Legacy-Header 请求头吗？", "expected": ["M38"], "notes": "Obsolete identifier 'X-Legacy-Header' must resurrect M38"},
-    {"id": "Q12", "category": "long_note_needle", "query": "蓝绿发布如果 5xx 飙升，紧急回滚脚本和参数是什么？", "expected": ["M23"], "notes": "Answer buried mid-paragraph inside long runbook M23"},
-    {"id": "Q13", "category": "exact_identifier", "query": "测试环境磁盘快满触发的那个故障后来加了多少 GB 阈值？", "expected": ["M17"], "notes": "Quantitative detail lookup"},
-    {"id": "Q14", "category": "semantic_paraphrase", "query": "批量重排显存暴涨 OOM 怎么压下去的？", "expected": ["M18"], "notes": "GPU OOM & packed SDPA memory note"},
-    {"id": "Q15", "category": "semantic_paraphrase", "query": "下雨天不能去河边跑步时我一般做什么运动？", "expected": ["M24"], "notes": "Rainy day exercise alternative"},
-    {"id": "Q16", "category": "semantic_paraphrase", "query": "家里的宠物饮水机滤芯几号要换？", "expected": ["M34"], "notes": "Cat care routine"},
-    {"id": "Q17", "category": "semantic_paraphrase", "query": "写代码 CR 时我最看重哪几个风险点？", "expected": ["M14"], "notes": "Code review checklist"},
-    {"id": "Q18", "category": "semantic_paraphrase", "query": "哪些 HTTP 状态码可以重试，哪些绝对不能重试？", "expected": ["M30"], "notes": "HTTP retry policy"},
-    {"id": "Q19", "category": "cross_lingual", "query": "GitHub Actions CI 用的是什么 Python 和 Node 版本？", "expected": ["M21"], "notes": "ZH query -> EN CI matrix"},
-    {"id": "Q20", "category": "semantic_paraphrase", "query": "短期出差行李里必带的数码配件有哪些？", "expected": ["M26"], "notes": "Travel packing checklist"},
-    {"id": "Q21", "category": "semantic_paraphrase", "query": "后端存储改动和前端无障碍分别找哪位同事复核？", "expected": ["M27"], "notes": "Design review partners"},
-    {"id": "Q22", "category": "semantic_paraphrase", "query": "早上冲黑咖啡习惯用什么豆子和温度？", "expected": ["M06"], "notes": "Morning coffee preference"},
-    {"id": "Q23", "category": "exact_identifier", "query": "服务端 JSON 日志必须包含哪五个字段？", "expected": ["M40"], "notes": "Structured logging schema"},
-    {"id": "Q24", "category": "semantic_paraphrase", "query": "回答技术排障问题时我偏好什么表达结构？", "expected": ["M20"], "notes": "Response conciseness preference"}
+    {
+      "id": "P01",
+      "category": "semantic_paraphrase",
+      "query": "下午困了想提神，但怕晚上睡不着该喝什么？",
+      "expected": [
+        "M07"
+      ]
+    },
+    {
+      "id": "P02",
+      "category": "semantic_paraphrase",
+      "query": "点外卖要帮我避开哪些容易过敏的东西？",
+      "expected": [
+        "M25"
+      ]
+    },
+    {
+      "id": "P03",
+      "category": "semantic_paraphrase",
+      "query": "批量重排显存暴涨 OOM 怎么压下去的？",
+      "expected": [
+        "M18"
+      ]
+    },
+    {
+      "id": "P04",
+      "category": "semantic_paraphrase",
+      "query": "下雨天不能去河边跑步时我一般做什么运动？",
+      "expected": [
+        "M24"
+      ]
+    },
+    {
+      "id": "P05",
+      "category": "semantic_paraphrase",
+      "query": "家里的宠物饮水机滤芯几号要换？",
+      "expected": [
+        "M34"
+      ]
+    },
+    {
+      "id": "P06",
+      "category": "semantic_paraphrase",
+      "query": "写代码 CR 时我最看重哪几个风险点？",
+      "expected": [
+        "M14"
+      ]
+    },
+    {
+      "id": "P07",
+      "category": "semantic_paraphrase",
+      "query": "哪些 HTTP 状态码可以重试，哪些绝对不能重试？",
+      "expected": [
+        "M30"
+      ]
+    },
+    {
+      "id": "P08",
+      "category": "semantic_paraphrase",
+      "query": "短期出差行李里必带的数码配件有哪些？",
+      "expected": [
+        "M26"
+      ]
+    },
+    {
+      "id": "P09",
+      "category": "semantic_paraphrase",
+      "query": "早上冲黑咖啡习惯用什么豆子和温度？",
+      "expected": [
+        "M06"
+      ]
+    },
+    {
+      "id": "P10",
+      "category": "semantic_paraphrase",
+      "query": "回答技术排障问题时我偏好什么表达结构？",
+      "expected": [
+        "M20"
+      ]
+    },
+    {
+      "id": "P11",
+      "category": "semantic_paraphrase",
+      "query": "家里照片库怎么做的异地和本地多重容灾备份？",
+      "expected": [
+        "M39"
+      ]
+    },
+    {
+      "id": "P12",
+      "category": "semantic_paraphrase",
+      "query": "读书写技术笔记我平时用哪三段模板，字数限制多少？",
+      "expected": [
+        "M31"
+      ]
+    },
+    {
+      "id": "P13",
+      "category": "semantic_paraphrase",
+      "query": "工作日晚上睡觉前手机怎么处理助眠的？",
+      "expected": [
+        "M64"
+      ]
+    },
+    {
+      "id": "P14",
+      "category": "semantic_paraphrase",
+      "query": "桌面主屏幕分辨率、刷新率和晚上护眼怎么配的？",
+      "expected": [
+        "M16"
+      ]
+    },
+    {
+      "id": "P15",
+      "category": "semantic_paraphrase",
+      "query": "日常办公用的那把机械键盘是什么配列和轴体？",
+      "expected": [
+        "M15"
+      ]
+    },
+    {
+      "id": "P16",
+      "category": "semantic_paraphrase",
+      "query": "功能分支合进主干之前 Git 怎么整理提交历史？",
+      "expected": [
+        "M36"
+      ]
+    },
+    {
+      "id": "P17",
+      "category": "cross_lingual",
+      "query": "为什么后端的 SSE 推送每隔一分钟就会断掉？",
+      "expected": [
+        "M29"
+      ]
+    },
+    {
+      "id": "P18",
+      "category": "cross_lingual",
+      "query": "Docker CI 构建太慢了怎么利用缓存提速？",
+      "expected": [
+        "M03"
+      ]
+    },
+    {
+      "id": "P19",
+      "category": "cross_lingual",
+      "query": "如何避免并发写 SQLite 时出现锁冲突和 WAL 无限膨胀？",
+      "expected": [
+        "M12"
+      ]
+    },
+    {
+      "id": "P20",
+      "category": "cross_lingual",
+      "query": "GitHub Actions CI 用的是什么 Python 和 Node 版本？",
+      "expected": [
+        "M21"
+      ]
+    },
+    {
+      "id": "P21",
+      "category": "cross_lingual",
+      "query": "Windows 上怎么防止父进程崩溃留下孤儿 GPU 推理子进程？",
+      "expected": [
+        "M60"
+      ]
+    },
+    {
+      "id": "P22",
+      "category": "cross_lingual",
+      "query": "PyTorch 推理报显存不足 OOM 怎么通过环境变量和降级阈值兜底？",
+      "expected": [
+        "M59"
+      ]
+    },
+    {
+      "id": "P23",
+      "category": "cross_lingual",
+      "query": "为什么不要把 user_id 或原始 URL 路径放进 Prometheus 指标标签？",
+      "expected": [
+        "M61"
+      ]
+    },
+    {
+      "id": "P24",
+      "category": "cross_lingual",
+      "query": "每晚怎么做 SQLite 数据库快照备份和完整性校验？",
+      "expected": [
+        "M13"
+      ]
+    },
+    {
+      "id": "P25",
+      "category": "cross_lingual",
+      "query": "How does permanent memory erasure prevent re-ingestion without storing plaintext?",
+      "expected": [
+        "M62"
+      ]
+    },
+    {
+      "id": "P26",
+      "category": "cross_lingual",
+      "query": "What are the maximum byte limits for USER.md and MEMORY.md hot-layer files?",
+      "expected": [
+        "M63"
+      ]
+    },
+    {
+      "id": "P27",
+      "category": "cross_lingual",
+      "query": "How are internal test TLS certificates automatically renewed before expiration?",
+      "expected": [
+        "M32"
+      ]
+    },
+    {
+      "id": "P28",
+      "category": "cross_lingual",
+      "query": "Which Rust crates and LTO setting are used in the internal log parser CLI?",
+      "expected": [
+        "M28"
+      ]
+    },
+    {
+      "id": "P29",
+      "category": "hard_distractor",
+      "query": "负责 API 限流的那套 Redis 用的是什么淘汰策略？",
+      "expected": [
+        "M05"
+      ]
+    },
+    {
+      "id": "P30",
+      "category": "hard_distractor",
+      "query": "存用户登录会话的 Redis 为什么关了 AOF？",
+      "expected": [
+        "M04"
+      ]
+    },
+    {
+      "id": "P31",
+      "category": "hard_distractor",
+      "query": "数据库表结构迁移评审时 Alembic 怎么配置？",
+      "expected": [
+        "M01"
+      ]
+    },
+    {
+      "id": "P32",
+      "category": "hard_distractor",
+      "query": "生产环境 API Worker 的 PostgreSQL asyncpg 连接池上限设了多少？",
+      "expected": [
+        "M02"
+      ]
+    },
+    {
+      "id": "P33",
+      "category": "hard_distractor",
+      "query": "生产环境 Kubernetes 集群对外入口网关用的什么代理和限流？",
+      "expected": [
+        "M51"
+      ]
+    },
+    {
+      "id": "P34",
+      "category": "hard_distractor",
+      "query": "测试环境 Staging Kubernetes 入口网关用的是哪个组件和白名单网段？",
+      "expected": [
+        "M52"
+      ]
+    },
+    {
+      "id": "P35",
+      "category": "hard_distractor",
+      "query": "前端组件单元测试跑的是什么框架，不用浏览器那种？",
+      "expected": [
+        "M53"
+      ]
+    },
+    {
+      "id": "P36",
+      "category": "hard_distractor",
+      "query": "前端端到端浏览器回归测试是用什么工具跑的？",
+      "expected": [
+        "M54"
+      ]
+    },
+    {
+      "id": "P37",
+      "category": "hard_distractor",
+      "query": "做浓缩意式咖啡时 DF64 磨豆机调多少格、粉水比多少？",
+      "expected": [
+        "M55"
+      ]
+    },
+    {
+      "id": "P38",
+      "category": "hard_distractor",
+      "query": "手冲耶加雪菲用栗子 S3 手摇磨豆机刻度调几格？",
+      "expected": [
+        "M56"
+      ]
+    },
+    {
+      "id": "P39",
+      "category": "hard_distractor",
+      "query": "发版涉及鉴权和沙箱安全边界改动要找谁做威胁建模签字？",
+      "expected": [
+        "M57"
+      ]
+    },
+    {
+      "id": "P40",
+      "category": "hard_distractor",
+      "query": "线上数据库慢查询锁表应急排障优先联系谁？",
+      "expected": [
+        "M58"
+      ]
+    },
+    {
+      "id": "P41",
+      "category": "supersession",
+      "query": "我们现在的 Graphite 监控采集间隔是多少？",
+      "expected": [
+        "M09"
+      ]
+    },
+    {
+      "id": "P42",
+      "category": "supersession",
+      "query": "前端插件现在还是用 Webpack 5 打包吗？",
+      "expected": [
+        "M11"
+      ]
+    },
+    {
+      "id": "P43",
+      "category": "supersession",
+      "query": "本地回环接口还要传 X-Legacy-Header 请求头吗？",
+      "expected": [
+        "M38"
+      ]
+    },
+    {
+      "id": "P44",
+      "category": "supersession",
+      "query": "Python 项目静态检查还用 flake8 和 black 吗？",
+      "expected": [
+        "M42"
+      ]
+    },
+    {
+      "id": "P45",
+      "category": "supersession",
+      "query": "异步事件总线现在还是跑在 RabbitMQ 上吗？",
+      "expected": [
+        "M44"
+      ]
+    },
+    {
+      "id": "P46",
+      "category": "supersession",
+      "query": "本地文档检索还要启动 Elasticsearch 7.17 吗？",
+      "expected": [
+        "M46"
+      ]
+    },
+    {
+      "id": "P47",
+      "category": "supersession",
+      "query": "远程连回实验室主机现在还用 OpenVPN 1194 吗？",
+      "expected": [
+        "M48"
+      ]
+    },
+    {
+      "id": "P48",
+      "category": "supersession",
+      "query": "内部 CI 流水线还维护那套自建 Jenkins 吗？",
+      "expected": [
+        "M50"
+      ]
+    },
+    {
+      "id": "P49",
+      "category": "long_note_needle",
+      "query": "蓝绿发布如果 5xx 飙升，紧急回滚脚本和参数是什么？",
+      "expected": [
+        "M23"
+      ]
+    },
+    {
+      "id": "P50",
+      "category": "long_note_needle",
+      "query": "数据库迁移完成准备递增 user_version 时，新的 SQLite 应用标识十六进制值是多少？",
+      "expected": [
+        "M65"
+      ]
+    },
+    {
+      "id": "P51",
+      "category": "long_note_needle",
+      "query": "缓存击穿导致数据库 CPU 打满时，通过哪个特征开关临时关闭高耗时重排链路？",
+      "expected": [
+        "M66"
+      ]
+    },
+    {
+      "id": "P52",
+      "category": "long_note_needle",
+      "query": "Linux 主机加固后 SSH 改到了哪个端口，journald 日志容量上限设了多少？",
+      "expected": [
+        "M67"
+      ]
+    },
+    {
+      "id": "P53",
+      "category": "long_note_needle",
+      "query": "排查检索尾延迟时，WAL 文件超过多大需要怀疑被动 checkpoint 卡顿？",
+      "expected": [
+        "M68"
+      ]
+    },
+    {
+      "id": "P54",
+      "category": "long_note_needle",
+      "query": "Windows 下清理临时 SQLite 测试目录前不显式关闭句柄会报什么错误码？",
+      "expected": [
+        "M69"
+      ]
+    },
+    {
+      "id": "P55",
+      "category": "exact_identifier",
+      "query": "测试环境磁盘快满触发的那个故障后来加了多少 GB 阈值？",
+      "expected": [
+        "M17"
+      ]
+    },
+    {
+      "id": "P56",
+      "category": "exact_identifier",
+      "query": "服务端 JSON 日志必须包含哪五个字段？",
+      "expected": [
+        "M40"
+      ]
+    },
+    {
+      "id": "P57",
+      "category": "exact_identifier",
+      "query": "JSON-RPC Worker 的 -32003 和 -32005 错误码分别代表什么？",
+      "expected": [
+        "M70"
+      ]
+    },
+    {
+      "id": "P58",
+      "category": "exact_identifier",
+      "query": "本地开发约定里前端开发服务和后端 API 分别占哪两个端口？",
+      "expected": [
+        "M35"
+      ]
+    },
+    {
+      "id": "P59",
+      "category": "exact_identifier",
+      "query": "前端无障碍走查和后端存储引擎复核分别找哪两位同事？",
+      "expected": [
+        "M27"
+      ]
+    },
+    {
+      "id": "P60",
+      "category": "exact_identifier",
+      "query": "新建 Python 工具包的元数据和测试框架标准是什么？",
+      "expected": [
+        "M33"
+      ]
+    }
+  ],
+  "negative_queries": [
+    {
+      "id": "N01",
+      "category": "casual_chitchat",
+      "query": "早上好呀"
+    },
+    {
+      "id": "N02",
+      "category": "casual_chitchat",
+      "query": "好的，收到谢谢"
+    },
+    {
+      "id": "N03",
+      "category": "casual_chitchat",
+      "query": "嗯嗯明白了"
+    },
+    {
+      "id": "N04",
+      "category": "casual_chitchat",
+      "query": "哈哈哈太真实了"
+    },
+    {
+      "id": "N05",
+      "category": "casual_chitchat",
+      "query": "在吗"
+    },
+    {
+      "id": "N06",
+      "category": "casual_chitchat",
+      "query": "先歇会儿，晚点再聊"
+    },
+    {
+      "id": "N07",
+      "category": "casual_chitchat",
+      "query": "今天天气真不错"
+    },
+    {
+      "id": "N08",
+      "category": "casual_chitchat",
+      "query": "刚吃完午饭有点困"
+    },
+    {
+      "id": "N09",
+      "category": "casual_chitchat",
+      "query": "hello there"
+    },
+    {
+      "id": "N10",
+      "category": "casual_chitchat",
+      "query": "thanks a lot!"
+    },
+    {
+      "id": "N11",
+      "category": "casual_chitchat",
+      "query": "太棒了辛苦啦"
+    },
+    {
+      "id": "N12",
+      "category": "casual_chitchat",
+      "query": "等一下我喝口水"
+    },
+    {
+      "id": "N13",
+      "category": "casual_chitchat",
+      "query": "行，那就这样吧"
+    },
+    {
+      "id": "N14",
+      "category": "casual_chitchat",
+      "query": "周末过得真快啊"
+    },
+    {
+      "id": "N15",
+      "category": "casual_chitchat",
+      "query": "ok got it"
+    },
+    {
+      "id": "N16",
+      "category": "lexical_overlap_trap",
+      "query": "Redis Cluster 官方架构里一共有多少个哈希槽（hash slots）？"
+    },
+    {
+      "id": "N17",
+      "category": "lexical_overlap_trap",
+      "query": "PostgreSQL 的 MVCC 多版本并发控制底层 xmin 和 xmax 是怎么工作的？"
+    },
+    {
+      "id": "N18",
+      "category": "lexical_overlap_trap",
+      "query": "SQLite 内部的 B-tree 节点分裂和页溢出的算法原理是什么？"
+    },
+    {
+      "id": "N19",
+      "category": "lexical_overlap_trap",
+      "query": "Docker 容器底层用到的 Linux namespace 和 cgroups v2 有什么区别？"
+    },
+    {
+      "id": "N20",
+      "category": "lexical_overlap_trap",
+      "query": "Python 的 GIL 全局解释器锁在 3.13 free-threaded 构建里是怎么去掉的？"
+    },
+    {
+      "id": "N21",
+      "category": "lexical_overlap_trap",
+      "query": "Rust 的 borrow checker 生命周期省略规则（lifetime elision）有哪三条？"
+    },
+    {
+      "id": "N22",
+      "category": "lexical_overlap_trap",
+      "query": "Nginx 的 epoll 事件驱动模型和 Apache prefork 模式本质区别在哪？"
+    },
+    {
+      "id": "N23",
+      "category": "lexical_overlap_trap",
+      "query": "Git 底层对象库里 blob、tree、commit 和 tag 四种对象怎么存储的？"
+    },
+    {
+      "id": "N24",
+      "category": "lexical_overlap_trap",
+      "query": "Kubernetes kube-scheduler 调度 Pod 时的 Filter 和 Score 两个阶段怎么做打分？"
+    },
+    {
+      "id": "N25",
+      "category": "lexical_overlap_trap",
+      "query": "TLS 1.3 握手为什么比 TLS 1.2 少了一个 RTT？"
+    },
+    {
+      "id": "N26",
+      "category": "lexical_overlap_trap",
+      "query": "PyTorch 自动微分引擎 autograd 构建动态计算图的原理是什么？"
+    },
+    {
+      "id": "N27",
+      "category": "lexical_overlap_trap",
+      "query": "WireGuard 协议用的 Noise_IKpsk2 加密握手流程长什么样？"
+    },
+    {
+      "id": "N28",
+      "category": "lexical_overlap_trap",
+      "query": "HTTP/3 基于 QUIC 协议怎么解决 TCP 队头阻塞问题？"
+    },
+    {
+      "id": "N29",
+      "category": "lexical_overlap_trap",
+      "query": "Prometheus 的 TSDB 时序数据库 Gorilla 浮点数压缩算法怎么实现的？"
+    },
+    {
+      "id": "N30",
+      "category": "lexical_overlap_trap",
+      "query": "耶加雪菲咖啡豆原产地埃塞俄比亚海拔大概多少米，日晒和水洗风味差在哪？"
+    },
+    {
+      "id": "N31",
+      "category": "lexical_overlap_trap",
+      "query": "猫为什么喜欢钻纸箱，从动物行为学角度有哪几种解释？"
+    },
+    {
+      "id": "N32",
+      "category": "lexical_overlap_trap",
+      "query": "长跑训练里的最大摄氧量 VO2max 和乳酸阈值配速有什么关系？"
+    },
+    {
+      "id": "N33",
+      "category": "lexical_overlap_trap",
+      "query": "RAID1、RAID5 和 RAID10 三种磁盘阵列的读写性能与容错区别是什么？"
+    },
+    {
+      "id": "N34",
+      "category": "lexical_overlap_trap",
+      "query": "JavaScript 事件循环里微任务队列和宏任务队列的执行先后顺序是怎样的？"
+    },
+    {
+      "id": "N35",
+      "category": "lexical_overlap_trap",
+      "query": "SHA-256 哈希算法里的 Merkle-Damgard 结构和压缩函数有多少轮？"
+    },
+    {
+      "id": "N36",
+      "category": "entity_mismatch",
+      "query": "我们线上 MySQL 8.0 的 innodb_buffer_pool_size 设了多少 GB？"
+    },
+    {
+      "id": "N37",
+      "category": "entity_mismatch",
+      "query": "同事 Wang 上次评审移动端 Flutter 页面提了什么意见？"
+    },
+    {
+      "id": "N38",
+      "category": "entity_mismatch",
+      "query": "我们 MongoDB 副本集的仲裁节点部署在哪个机房？"
+    },
+    {
+      "id": "N39",
+      "category": "entity_mismatch",
+      "query": "家里的金毛犬豆豆每周洗澡用什么牌子的沐浴露？"
+    },
+    {
+      "id": "N40",
+      "category": "entity_mismatch",
+      "query": "我那台 MacBook Pro M4 平时外接的雷电扩展坞是什么型号？"
+    },
+    {
+      "id": "N41",
+      "category": "entity_mismatch",
+      "query": "上次去京都旅游订的那家温泉旅馆叫什么名字？"
+    },
+    {
+      "id": "N42",
+      "category": "entity_mismatch",
+      "query": "我们 GraphQL 网关用的 Apollo Federation 版本号是多少？"
+    },
+    {
+      "id": "N43",
+      "category": "entity_mismatch",
+      "query": "财务报销系统里的 SAP 成本中心编码是多少？"
+    },
+    {
+      "id": "N44",
+      "category": "entity_mismatch",
+      "query": "我的吉他拨片平时用 0.73mm 还是 1.0mm 的？"
+    },
+    {
+      "id": "N45",
+      "category": "entity_mismatch",
+      "query": "上次给爸妈买的降压药每天早上吃几粒？"
+    },
+    {
+      "id": "N46",
+      "category": "entity_mismatch",
+      "query": "公司内部 GitLab Runner 的并发上限我们配成了几个？"
+    },
+    {
+      "id": "N47",
+      "category": "entity_mismatch",
+      "query": "我订阅的经济学人杂志每年几月份自动续费？"
+    },
+    {
+      "id": "N48",
+      "category": "entity_mismatch",
+      "query": "我们自建 MinIO 集群的纠删码条带数设了 EC:4 还是 EC:2？"
+    },
+    {
+      "id": "N49",
+      "category": "entity_mismatch",
+      "query": "我最喜欢的滑雪场是崇礼还是长白山？"
+    },
+    {
+      "id": "N50",
+      "category": "entity_mismatch",
+      "query": "我们的 Ansible playbook 存放主控机 SSH 跳转配置的变量名叫什么？"
+    },
+    {
+      "id": "N51",
+      "category": "hypothetical_or_fiction",
+      "query": "帮我写一段科幻小说开头：主角在木卫二冰下基地检修核反应堆。"
+    },
+    {
+      "id": "N52",
+      "category": "hypothetical_or_fiction",
+      "query": "假设我要给一个完全陌生的初创团队设计零基础博客系统，用什么技术栈简单？"
+    },
+    {
+      "id": "N53",
+      "category": "hypothetical_or_fiction",
+      "query": "朋友说他家猫不爱喝水，一般有什么通用办法诱导猫咪多喝水？"
+    },
+    {
+      "id": "N54",
+      "category": "hypothetical_or_fiction",
+      "query": "给我出三道经典的动态规划面试算法题并附思路。"
+    },
+    {
+      "id": "N55",
+      "category": "hypothetical_or_fiction",
+      "query": "把下面这句话翻译成地道的英文：我们在灰度发布前需要充分演练回滚方案。"
+    },
+    {
+      "id": "N56",
+      "category": "hypothetical_or_fiction",
+      "query": "写一个 Python 装饰器，实现带超时参数的简单函数计时打印。"
+    },
+    {
+      "id": "N57",
+      "category": "hypothetical_or_fiction",
+      "query": "假如一台电脑只有 4GB 内存装什么轻量 Linux 发行版最流畅？"
+    },
+    {
+      "id": "N58",
+      "category": "hypothetical_or_fiction",
+      "query": "帮我想五个适合开源数据库项目的英文名字，简短好记就行。"
+    },
+    {
+      "id": "N59",
+      "category": "hypothetical_or_fiction",
+      "query": "写一段 SQL 练习题：按部门统计员工平均工资并筛选高于 15000 的部门。"
+    },
+    {
+      "id": "N60",
+      "category": "hypothetical_or_fiction",
+      "query": "解释一下 CAP 定理里 CP 系统和 AP 系统在网络分区时的取舍。"
+    }
   ]
 }

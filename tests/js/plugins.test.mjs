@@ -252,3 +252,21 @@ test('dsh-memory-panel: clean 6 routes, default worker path, and VM-verified cli
   assert.ok(slots.some((s) => s.meta?.name === 'main' && s.meta?.key === 'memory'));
   assert.ok(locales.some((l) => l.ns === 'memory.panel'));
 });
+
+test('dsh-auto-recall: protectedIds stays open without optional continuity/bridge plugins and fails closed if bridge requires continuity', async () => {
+  const { protectedIds, currentTurnRestricted } = await importFile(
+    path.join(AUTO_RECALL_DIR, 'lib', 'group-turn.js'),
+  );
+  const standaloneCtx = { get: () => undefined };
+  assert.equal(protectedIds(standaloneCtx, 'sess-1', 0), undefined);
+  assert.equal(currentTurnRestricted(standaloneCtx, 'sess-1', { turnId: 'u1', generation: 0 }), false);
+
+  const bridgeWithoutContinuity = {
+    get: (k) => (k === 'dshQqBridge' ? { admitGroupResumeTurn: () => null } : undefined),
+  };
+  assert.equal(protectedIds(bridgeWithoutContinuity, 'sess-1', 0), null);
+  assert.equal(currentTurnRestricted(bridgeWithoutContinuity, 'sess-1', { turnId: 'u1', generation: 0 }), true);
+
+  const brokenContinuity = { get: (k) => (k === 'dshContinuity' ? {} : undefined) };
+  assert.equal(protectedIds(brokenContinuity, 'sess-1', 0), null);
+});

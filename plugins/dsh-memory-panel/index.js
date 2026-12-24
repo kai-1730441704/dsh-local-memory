@@ -129,6 +129,7 @@ export function apply(ctx, rawConfig = {}) {
     getPanelExposure,
     getAutoRecall,
     getDshMood,
+    getContinuity: () => ctx.get?.('dshContinuity') ?? ctx.dshContinuity,
     broadcastPanelEvent,
     syncProspectiveCache,
     isPanelPrivateMode,

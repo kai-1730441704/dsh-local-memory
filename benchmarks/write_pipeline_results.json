@@ -1,0 +1,45 @@
+{
+  "timestamp_utc": "2026-12-24T16:53:04Z",
+  "mode": "live_0.6b",
+  "total_passed": 5,
+  "total_executed": 5,
+  "pass_rate": 1.0,
+  "checks": {
+    "dual_track_windowing": {
+      "passed": true,
+      "ordinary_turns_buffered_before_flush": 6,
+      "cloud_tasks_for_7_ordinary_turns": 1,
+      "cloud_call_reduction_pct": 85.7,
+      "sync_rule_fast_path_ms": 48.86,
+      "sync_rule_tier": "L_pinned"
+    },
+    "shadow_same_tx_clean_fts": {
+      "passed": true,
+      "verified_immediate_after_commit": true
+    },
+    "write_noise_and_demotion_gates": {
+      "passed": true,
+      "bare_anaphora_rejected": true,
+      "third_party_preference_rejected": true,
+      "joke_demoted_to_T0_1d": true,
+      "temporary_request_demoted": true,
+      "negation_flip_rejected": true
+    },
+    "t0_quota_and_cold_eviction": {
+      "passed": true,
+      "t0_daily_limit": 25,
+      "attempted": 28,
+      "admitted": 25,
+      "cold_archived_after_expiry": 5
+    },
+    "live_0.6b_vector_auto_merge_and_supersession": {
+      "passed": true,
+      "near_dup_cosine": 0.9625,
+      "single_slot_cosine": 0.9925,
+      "near_dup_auto_retired": true,
+      "single_slot_auto_retired": true,
+      "supersession_link_reason": "single_slot_conflict",
+      "vector_backend": "local-0.6b-raw-v1"
+    }
+  }
+}

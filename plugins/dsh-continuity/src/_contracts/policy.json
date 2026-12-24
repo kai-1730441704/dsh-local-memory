@@ -1,0 +1,14 @@
+{
+  "ownerTimeZone": "Asia/Shanghai",
+  "time": {
+    "ownerZoneEnv": "DSH_OWNER_TIMEZONE",
+    "dayMs": 86400000,
+    "millisecondThreshold": 100000000000,
+    "recentDays": 6,
+    "lastWeekDays": 13
+  },
+  "continuity": {
+    "workFocusTtlMs": 14400000,
+    "omitEnglishWorkFieldsInBalancedMode": true
+  }
+}

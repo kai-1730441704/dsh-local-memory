@@ -4,7 +4,7 @@ const REASONING_BLOCK_RE = /<(think|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/giu;
 const PROACTIVE_TAG_RE = /^\s*<proactive(?:_[a-z0-9-]+)?(?:\s|\/|>)/iu;
 const NO_OP_TAG_RE = /^<no_op(?:\s*\/)?>/iu;
 
-export const DELIVERY_STATUS_EVENT = 'plugin:dsh-wakeup/delivery-status';
+export const DELIVERY_STATUS_EVENT = 'dsh:proactive/delivery-status';
 export const FAILED_DELIVERY_STATUS_LIST = Object.freeze(['suppressed_noop', 'delivery_failed']);
 export const FAILED_DELIVERY_STATUSES = new Set(FAILED_DELIVERY_STATUS_LIST);
 

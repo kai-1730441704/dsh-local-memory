@@ -1,0 +1,24 @@
+{
+  "name": "dsh-continuity",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "description": "Session continuity, evidence-grounded compaction journal, KV-cache-aware idle tool pruning, and forget-safe privacy slicing plugin for DSH",
+  "files": [
+    "src/**",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

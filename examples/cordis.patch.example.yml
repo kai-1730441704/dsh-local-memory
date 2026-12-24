@@ -1,11 +1,12 @@
 # Example DeepSeek Harness (DSH) cordis.patch.yml snippet
-# Note: Use absolute paths for dbPath, hotDir, workerScript, and modelAssetRoot.
+# Note: Use absolute paths for dbPath, hotDir, workerScript, modelAssetRoot, and dataDir.
 
 - insert:
     - id: memory-panel
       name: dsh-memory-panel
       config:
         sandbox: true
+        # retrieval_profile: c1_live  # Enable dual-0.6B + C1 retrieval (default: v2_safe)
         # Optional overrides (defaults resolve relative to checkout / ~/.dsh/memory via os.homedir()):
         # pythonBin: python3
         # workerScript: /abs/path/to/dsh-local-memory/runtime/sandbox_v2/worker_v2.py
@@ -19,6 +20,7 @@
       config:
         enabled: true
         shadow: false
+        # retrieval_profile: c1_live  # Enable dual-0.6B + C1 retrieval (default: v2_safe)
         contextualRecall: true
         recallIntentGate: true
         focusedRecall: true
@@ -27,3 +29,13 @@
         allowPrivateRecall: true
         k: 6
         budgetTokens: 1200
+
+    - id: continuity
+      name: dsh-continuity
+      config:
+        mode: conservative
+        dataDir: /abs/path/to/dsh-memory/continuity  # Required absolute path whenever mode != disabled
+        # ownerTimeZone: Asia/Shanghai
+        idleToolPruneEnabled: true
+        compactAlertEnabled: true
+        metricsEnabled: true

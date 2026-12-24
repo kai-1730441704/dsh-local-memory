@@ -499,6 +499,54 @@ def test_deferred_recall_confirm_and_abort_non_reinforcement(tmp_path: Path):
             },
         )["result"]
         assert replay["confirmed"] is False and replay.get("duplicate") is True
+
+        # Standalone mode (no authVersion synced or passed) must also issue confirmation_id and confirm cleanly.
+        standalone = _rpc(
+            worker,
+            "recall.query",
+            {
+                "session_id": "sess-standalone",
+                "query": "Neovim Lua LSP",
+                "current_user_text": "Which Neovim Lua LSP config do I prefer?",
+                "purpose": "active",
+                "mode": "fts",
+                "turnId": "turn-standalone-1",
+                "defer_confirmation": True,
+            },
+        )["result"]
+        assert standalone.get("confirmation_id")
+        assert "authVersion" not in standalone["binding"]
+        standalone_ok = _rpc(
+            worker,
+            "recall.confirm",
+            {
+                **standalone["binding"],
+                "confirmation_id": standalone["confirmation_id"],
+                "current_user_text": "Which Neovim Lua LSP config do I prefer?",
+                "mem_ids": [mid],
+                "archive_ids": [],
+                "delivered_output": True,
+                "delivery_outcome": "completed",
+            },
+        )["result"]
+        assert standalone_ok["confirmed"] is True
+
+        # Policy-scoped session with authVersion must stay fail-closed when authVersion is omitted.
+        _rpc(worker, "privacy.sync", {"session_id": "sess-scoped", "authVersion": 7})
+        scoped_missing = _rpc(
+            worker,
+            "recall.query",
+            {
+                "session_id": "sess-scoped",
+                "query": "Neovim Lua LSP",
+                "current_user_text": "Which Neovim Lua LSP config do I prefer?",
+                "purpose": "active",
+                "mode": "fts",
+                "turnId": "turn-scoped-1",
+                "defer_confirmation": True,
+            },
+        )["result"]
+        assert "confirmation_id" not in scoped_missing
     finally:
         worker.close()
 

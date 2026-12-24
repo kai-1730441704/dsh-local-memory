@@ -354,13 +354,20 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
     if purpose == "active":
         items, cold_matches = items[:3], cold_matches[:3]
     binding = {}
+    session_auth = self.queue._policy(self._conn, session).get("authVersion") if session else None
+    auth_version = params.get("authVersion")
+    auth_ok = (
+        True
+        if session_auth is None
+        else (type(auth_version) is type(session_auth) and auth_version == session_auth)
+    )
     if (
         recordable
         and session
         and current
         and (items or cold_matches)
         and params.get("turnId")
-        and params.get("authVersion") is not None
+        and auth_ok
     ):
         confirmation_id = uuid4().hex
         binding = {
@@ -368,7 +375,7 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
             "turnId": params["turnId"],
             "requestId": params.get("requestId") or uuid4().hex,
             "attempt": params.get("attempt", 1),
-            "authVersion": params["authVersion"],
+            **({"authVersion": auth_version} if auth_version is not None else {}),
             "forgetEpoch": epoch(self._conn),
             "contentHash": hashlib.sha256(json.dumps([current, items, cold_matches], sort_keys=True).encode()).hexdigest(),
         }
@@ -378,6 +385,7 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
 
         pending = {
             **binding,
+            "authVersion": auth_version,
             "deferred": params.get("defer_confirmation") is True,
             "said_at": params.get("said_at"),
             "assoc": assoc,
@@ -443,6 +451,7 @@ def confirm_recall(self, params):
             "tool_calls",
         ):
             return reject
+    session_auth = self.queue._policy(self._conn, session).get("authVersion") if session else None
     if (
         not p
         or self.read_only
@@ -452,6 +461,8 @@ def confirm_recall(self, params):
         or params.get("enabled") is False
         or p["scope"] != scope(params)
         or any(type(params.get(k)) is not type(v) or params[k] != v for k, v in p["binding"].items())
+        or (p["authVersion"] is None and params.get("authVersion") is not None)
+        or (session_auth is not None and (type(p["authVersion"]) is not type(session_auth) or p["authVersion"] != session_auth))
         or epoch(self._conn) != p["forgetEpoch"]
     ):
         return reject

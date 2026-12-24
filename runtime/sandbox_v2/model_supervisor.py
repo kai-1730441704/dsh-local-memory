@@ -8,8 +8,6 @@ import os
 from pathlib import Path
 import secrets
 import socket
-import sqlite3
-import struct
 import sys
 import threading
 import time
@@ -130,28 +128,6 @@ def cosine(a, b):
     if not math.isfinite(value):
         raise ValueError("invalid cosine")
     return min(1., value)
-
-
-def verify_ollama_vector_compat(embed_client, db_path):
-    uri = Path(db_path).resolve().as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
-        rows = conn.execute("SELECT c.text,v.dim,v.vec FROM vectors v LEFT JOIN chunks c ON c.id=v.chunk_id "
-                            "WHERE v.backend='local-0.6b' ORDER BY v.chunk_id").fetchall()
-    from .core import security, text as core_text
-    scores, failed, guarded = [], 0, 0
-    for text, dim, blob in rows:
-        if not text or security.contains_credential(text):
-            guarded += 1
-            continue
-        try:
-            vector = embed_client.embed([text], timeout=5)[0]
-            scores.append(cosine(vector, struct.unpack(f"<{dim}f", blob)))
-        except (core_text.BackendUnavailable, RuntimeError, ValueError, TypeError, ArithmeticError, struct.error, OSError, IndexError):
-            failed += 1
-    ok = bool(scores and not failed and not guarded and min(scores) >= .9999)
-    return dict(total=len(rows), compared=len(scores), failed=failed, guarded=guarded, threshold=.9999,
-                min=min(scores, default=None), mean=math.fsum(scores)/len(scores) if scores else None,
-                below=sum(s < .9999 for s in scores), compatible=ok, b5_full_rebuild=not ok)
 
 
 def random_port():

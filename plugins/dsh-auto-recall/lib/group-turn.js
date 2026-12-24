@@ -1,9 +1,9 @@
 export const continuity = ctx => ctx.get ? ctx.get('dshContinuity') : ctx.dshContinuity;
 const bridge = ctx => ctx.get ? ctx.get('dshQqBridge') : ctx.dshQqBridge;
-export function protectedIds(ctx, sid, generation) {
+export function protectedIds(ctx, sid, _generation) {
   try {
     const c = continuity(ctx);
-    if (!c?.getProtectedMessageIds) return generation != null || bridge(ctx)?.admitGroupResumeTurn ? null : undefined;
+    if (!c?.getProtectedMessageIds) return c || bridge(ctx)?.admitGroupResumeTurn ? null : undefined;
     const ids = c.getProtectedMessageIds(sid);
     return ids instanceof Set ? ids : null;
   } catch { return null; }
