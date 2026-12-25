@@ -7,6 +7,14 @@ import {
 import { HOT_PRIVATE_TAG_PATTERNS } from './limits.js';
 import { isLifeAutoSession } from './message.js';
 
+const TURN_SRC_TAIL = /\/D\d+:\d+$/u;
+
+function stripTurnTail(source) {
+  if (typeof source !== 'string') return '';
+  const trimmed = source.trim();
+  return trimmed ? trimmed.replace(TURN_SRC_TAIL, '') : '';
+}
+
 export function createPrivacy({ ctx, runtimeConfig, isV2 }) {
   function resolveMoodExposure(sessionId, pre) {
     try {
@@ -79,14 +87,23 @@ export function createPrivacy({ ctx, runtimeConfig, isV2 }) {
       if (item?.status !== 'live' || (item.privacy === 'private' && !allowPrivate)
           || containsCredential(item.source, item.subject, item.heading, item.heading_full, item.text)) return [];
       const text = String(item.text || '');
-      const sibling_context = siblingEntries(item.sibling_context).filter((entry) => (
-        !entry.continuity
-        && Boolean(item.privacy && item.zone && item.mem_id && item.source)
-        && entry.privacy === item.privacy && entry.zone === item.zone
-        && entry.mem_id === item.mem_id && entry.source === item.source
-        && !(exposure?.suppressWork && entry.zone === 'work')
-        && !containsCredential(entry.source, entry.heading, entry.text, entry.snippet)
-      ));
+      const itemSourceGroup = stripTurnTail(item.source);
+      const sibling_context = siblingEntries(item.sibling_context).filter((entry) => {
+        if (!entry || typeof entry !== 'object' || entry.continuity) return false;
+        if (!item.privacy || !item.zone || !item.source) return false;
+        if (entry.privacy !== item.privacy || entry.zone !== item.zone) return false;
+        if (entry.privacy === 'private' && !allowPrivate) return false;
+        if (exposure?.suppressWork && entry.zone === 'work') return false;
+        if (containsCredential(entry.source, entry.heading, entry.speaker, entry.text, entry.snippet)) return false;
+        if (entry.role === 'prev' || entry.role === 'next') {
+          if (typeof entry.text !== 'string' || !entry.text.trim() || typeof entry.source !== 'string') return false;
+          const entrySourceGroup = stripTurnTail(entry.source);
+          return Boolean(itemSourceGroup && entrySourceGroup && entrySourceGroup === itemSourceGroup);
+        }
+        return Boolean(item.mem_id)
+          && entry.mem_id === item.mem_id
+          && entry.source === item.source;
+      });
       return [{ ...item, text, sibling_context }];
     });
   }

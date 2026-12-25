@@ -219,35 +219,73 @@ def sync_clean_fts_incremental(conn):
                 conn.execute("INSERT OR REPLACE INTO retrieval_features VALUES(?,?,?,?,?,?,?,?)",feature)
                 conn.execute("INSERT INTO clean_fts(rowid,body,title,keywords) VALUES(?,?,?,?)",
                              (cid,*(" ".join(_tokens(t)) for t in (feature[3],feature[2],feature[4]))))
+            downstream = {
+                r[0] for r in conn.execute(
+                    "SELECT dst_id FROM edges WHERE src_id=? AND type='turn_next' AND dst_id<>?",
+                    (cid, cid),
+                )
+            }
+            for (tid,) in conn.execute(
+                "SELECT target_id FROM retrieval_dependencies "
+                "WHERE source_kind='turn_lead' AND source_id=? AND target_kind='ctx_lead'",
+                (str(cid),),
+            ):
+                if str(tid).isdigit() and int(tid) != cid:
+                    downstream.add(int(tid))
+            for dst_id in downstream:
+                conn.execute(
+                    "INSERT INTO vector_dirty(chunk_id,backend,reason,updated_at) "
+                    "SELECT id,?,'turn_next',unixepoch() FROM chunks WHERE id=? AND status='live' "
+                    "ON CONFLICT DO UPDATE SET reason=excluded.reason,updated_at=excluded.updated_at",
+                    (CTX, dst_id),
+                )
             conn.execute("DELETE FROM cfts_dirty WHERE chunk_id=?", (cid,))
     return len(ids)
 
 
 def _lead(conn, cid):
-    from .retrieval import CHUNK_SELECT, same_exposure
+    from .privacy_guard import forgotten
+    from .retrieval import CHUNK_SELECT, same_exposure, same_turn_exposure
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
     here = cursor.execute(CHUNK_SELECT.format(ph="?"),(cid,)).fetchone()
-    if not here or not here["chunk_index"] or here["chunk_index"] <= 0:
+    if not here:
         return ""
-    sql = CHUNK_SELECT.format(ph="""SELECT c.id FROM chunks c
-        JOIN retrieval_features f ON f.chunk_id=c.id
-        WHERE c.source=? AND c.mem_id IS ? AND c.chunk_index=? AND c.heading_full IS ?
-        AND c.chunk_total=? AND f.body_clean<>'' AND NOT EXISTS (
-            SELECT 1 FROM vector_exclusions e WHERE e.chunk_id=c.id)""")
-    rows = cursor.execute(sql,(here["source"],here["mem_id"],here["chunk_index"]-1,
-                             here["heading_full"],here["chunk_total"])).fetchall()
-    if len(rows)!=1 or not same_exposure(here,rows[0],{"allow_private":True}):
+    if here["chunk_index"] and here["chunk_index"] > 0:
+        sql = CHUNK_SELECT.format(ph="""SELECT c.id FROM chunks c
+            JOIN retrieval_features f ON f.chunk_id=c.id
+            WHERE c.source=? AND c.mem_id IS ? AND c.chunk_index=? AND c.heading_full IS ?
+            AND c.chunk_total=? AND f.body_clean<>'' AND NOT EXISTS (
+                SELECT 1 FROM vector_exclusions e WHERE e.chunk_id=c.id)""")
+        rows = cursor.execute(sql,(here["source"],here["mem_id"],here["chunk_index"]-1,
+                                 here["heading_full"],here["chunk_total"])).fetchall()
+        if len(rows)==1 and same_exposure(here,rows[0],{"allow_private":True}):
+            prev = rows[0]
+            if (not (here["parent_id"] or prev["parent_id"])
+                    or (here["parent_id"] or here["id"]) == (prev["parent_id"] or prev["id"])):
+                if not security.contains_credential(prev["text"],prev["heading_full"],prev["mem_subject"]) and not forgotten(
+                        conn,mem_id=prev["mem_id"],source=prev["source"],chunk_id=prev["id"],body=core_text.norm_ws(prev["text"])):
+                    return _clean(prev["text"])[-80:]
+    feat = cursor.execute("SELECT body_clean FROM retrieval_features WHERE chunk_id=?", (cid,)).fetchone()
+    body_len = len(feat["body_clean"]) if feat else len(_clean(here["text"]))
+    # Cross-turn _lead applies only to genuinely short elliptical replies (<90 chars)
+    # so normal self-contained turns never absorb the prior speaker's unrelated topic.
+    if body_len >= 90:
         return ""
-    prev = rows[0]
-    if (here["parent_id"] or prev["parent_id"]) and (
-            here["parent_id"] or here["id"]) != (prev["parent_id"] or prev["id"]):
+    turn_sql = CHUNK_SELECT.format(ph="""SELECT e.src_id FROM edges e
+        JOIN retrieval_features f ON f.chunk_id=e.src_id
+        WHERE e.dst_id=? AND e.type='turn_next' AND e.src_id<>? AND f.body_clean<>''
+        AND NOT EXISTS (SELECT 1 FROM vector_exclusions x WHERE x.chunk_id=e.src_id)""")
+    prev_rows = cursor.execute(turn_sql, (cid, cid)).fetchall()
+    if len(prev_rows) != 1:
         return ""
-    from .privacy_guard import forgotten
-    if security.contains_credential(prev["text"],prev["heading_full"],prev["mem_subject"]) or forgotten(
-            conn,mem_id=prev["mem_id"],source=prev["source"],chunk_id=prev["id"],body=core_text.norm_ws(prev["text"])):
+    prev = prev_rows[0]
+    if not same_turn_exposure(here, prev, {"allow_private": True}):
         return ""
-    return _clean(prev["text"])[-80:]
+    if security.contains_credential(prev["text"], prev["heading"], prev["heading_full"], prev["mem_subject"], prev["source"]) or forgotten(
+            conn, mem_id=prev["mem_id"], source=prev["source"], chunk_id=prev["id"], body=core_text.norm_ws(prev["text"])):
+        return ""
+    return _clean(prev["text"])[-100:]
 
 
 def vector_text(row, backend, conn=None):

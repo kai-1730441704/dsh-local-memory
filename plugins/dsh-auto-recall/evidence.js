@@ -170,22 +170,56 @@ function taskSubject(query) {
 
 // Short Chinese paraphrases can share content characters without sharing
 // entire segmented words. Require an independent answer form in that case.
-function structuredSupport(text, title, query, rank, parts) {
+function structuredSupport(text, title, query, rank, parts, pool) {
   if (!parts?.c1 || rank !== 1 || parts.cos < .45 || parts.rr < .45) return false;
   const content = query.replace(/(?:什么时候|为什么|怎么样|哪一个|之前|以前|当时|这[个套次]|那[个套次]|什么|多少|怎么|哪里|记得|我们)/gu,'')
     .replace(/[我你他她它的了呢吗是有在和就也都过给到把去用说做还要这那会很能不来]/gu,'');
   const common = new Set([...content].filter(ch => HAN.test(ch) && (title+text).includes(ch)));
   if (common.size >= 2 && PARAMETER_QUESTION.test(query)
       && /(?:[<>≥≤=×]\s*\d|\d+(?:\.\d+)?\s*[%％])/u.test(text)) return true;
-  return common.size > 0 && parts.rr - parts.rr_evidence.best_other_source >= .12
+  const rrEv = pool ?? parts.rr_evidence;
+  return common.size > 0 && parts.rr - (rrEv?.best_other_source ?? 0) >= .12
     && /[我你]/u.test(query) && /[说讲叫称]|比喻|形容/u.test(query)
     && /[「“『][^」”』]{4,}[」”』]/u.test(text);
+}
+
+function resolveRrEvidence(item) {
+  const partsEv = item?.parts?.rr_evidence;
+  const topEv = item?.rr_evidence;
+  if (partsEv && typeof partsEv === 'object') {
+    if (topEv && typeof topEv === 'object' && topEv !== partsEv) {
+      return { ...partsEv, ...topEv };
+    }
+    return partsEv;
+  }
+  return topEv && typeof topEv === 'object' ? topEv : undefined;
+}
+
+function buildQueriedActorFilter(rrEv) {
+  const list = Array.isArray(rrEv?.queried_actors) ? rrEv.queried_actors : [];
+  if (!list.length) return null;
+  const rawActors = list.map((name) => normalizeEvidence(name).replace(/['’]s$/u, '').trim()).filter(Boolean);
+  if (!rawActors.length) return null;
+  const actorSet = new Set();
+  for (const actor of rawActors) {
+    actorSet.add(actor);
+    for (const part of actor.split(/[\s._-]+/u)) {
+      if (part.length >= 2) actorSet.add(part);
+    }
+  }
+  const isActorTerm = (term) => {
+    const norm = normalizeEvidence(term).replace(/['’]s$/u, '').trim();
+    if (!norm) return false;
+    if (actorSet.has(norm)) return true;
+    return HAN.test(norm) && rawActors.some((actor) => HAN.test(actor) && actor.includes(norm));
+  };
+  return { rawActors, isActorTerm };
 }
 
 // Rank only already admitted, comparable answers. Count covered query
 // positions once, even if many overlapping bigrams occur in the passage.
 function preferAnswerCoverage(items, question) {
-  if (items.length < 2 || items.some(x => !x.parts?.c1 || !x.parts.rr_evidence
+  if (items.length < 2 || items.some(x => !x.parts?.c1 || !resolveRrEvidence(x)
       || x.superseded || x.kind === 'correction')) return;
   const query = normalizeEvidence(question);
   const identifiers = (question.match(/[a-z0-9_]+(?:[.:/\\-][a-z0-9_]+)*/giu) || [])
@@ -244,6 +278,11 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
       rejectedReasons.actor_mismatch = (rejectedReasons.actor_mismatch || 0) + 1;
       continue;
     }
+    const pool = resolveRrEvidence(item);
+    if (!options.activeLookup && pool?.veto_dominated === true) {
+      rejectedReasons.veto_dominated = (rejectedReasons.veto_dominated || 0) + 1;
+      continue;
+    }
     const fullHeading = item.heading_full || item.heading || item.subject || '';
     if ((options.selfInitiated || options.autonomous) && !corroborates(text, currentQuery, item.parts, fullHeading)) {
       rejectedReasons.unsupported = (rejectedReasons.unsupported || 0) + 1;
@@ -277,8 +316,16 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
     const correction = item.kind === 'correction' && rank <= 3 && ((supports && multiple) || (strong && grounded));
     const hasVector = Number.isFinite(cos) && cos > 0;
     const rr = item.parts?.rr ?? 0;
-    const pool = item.parts?.rr_evidence;
     const heading = String(fullHeading).split(/\s+>\s+/u).at(-1).trim();
+    const vetoedCount = pool?.vetoed_count ?? 0;
+    const vetoedBestRr = pool?.vetoed_best_rr ?? 0;
+    const lowPredCov = typeof pool?.predicate_cov === 'number'
+      && Number.isFinite(pool.predicate_cov)
+      && pool.predicate_cov < 0.45;
+    const suppressTierC = !options.activeLookup && (
+      vetoedBestRr >= 0.50
+      || (lowPredCov && !(vetoedCount === 0 && rr >= 0.72 && cos >= 0.68))
+    );
     // NFKC can glue circled list numbers to a numeric identifier.
     if (subject && pool && item.parts?.c1 && !bounded(boundaryText,subject)
         && !evidenceTerms(subject).some(t => !GENERIC_TITLE_TERMS.has(t) && t.length >= 3 && matches(t))) {
@@ -286,15 +333,34 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
       continue;
     }
     const numeric = currentQuery.match(/(?<![\w.-])\d{2,}(?:\.\d+)?(?![\w.-])/gu) || [];
-    const explicitTopic = pool && (quoted.some(term=>bounded(boundaryText,term))
-      || numeric.some(s=>new RegExp('(?<![a-z0-9_.-])'+s.replace('.','[.]')+'(?![a-z0-9_-]|[.]\\d)','u').test(boundaryText)));
+    const useActorFilter = !options.activeLookup
+      && (vetoedCount > 0 || vetoedBestRr >= 0.50 || (rr < 0.72 && lowPredCov));
+    const actorFilter = useActorFilter ? buildQueriedActorFilter(pool) : null;
+    const topicCurrent = actorFilter ? current.filter((t) => !actorFilter.isActorTerm(t)) : current;
+    const topicExact = actorFilter ? exact.filter((t) => !actorFilter.isActorTerm(t)) : exact;
+    const topicHits = actorFilter ? hits.filter((t) => !actorFilter.isActorTerm(t)) : hits;
+    const topicSupports = actorFilter ? topicCurrent.some(matches) : supports;
+    const topicStrong = actorFilter ? topicExact.some(matches) : strong;
+    const topicMultiple = actorFilter ? independent(topicHits) : multiple;
+    const topicTitled = actorFilter ? (item.routes?.includes('title') && topicCurrent.some(titleMatches)) : titled;
+    const topicQuoted = actorFilter ? quoted.filter((term) => !actorFilter.isActorTerm(term)) : quoted;
+    const numericMatch = numeric.some(s=>new RegExp('(?<![a-z0-9_.-])'+s.replace('.','[.]')+'(?![a-z0-9_-]|[.]\\d)','u').test(boundaryText));
+    const explicitTopic = pool && (quoted.some(term=>bounded(boundaryText,term)) || numericMatch);
+    const topicExplicit = pool && (topicQuoted.some(term=>bounded(boundaryText,term)) || numericMatch);
+    let topicQuery = currentQuery;
+    if (actorFilter) {
+      for (const actor of actorFilter.rawActors) {
+        const escaped = actor.replace(/[.*+?^$()|[\]\\]/gu, '\\$&');
+        topicQuery = topicQuery.replace(new RegExp(escaped, 'giu'), ' ');
+      }
+    }
     const pairSupport = pool && [...normalizeEvidence(currentQuery).matchAll(/(?=([\p{Script=Han}]{2}))/gu)]
-      .some(([,p])=>!GENERIC_TITLE_TERMS.has(p) &&
+      .some(([,p])=>!GENERIC_TITLE_TERMS.has(p) && !(actorFilter && actorFilter.isActorTerm(p)) &&
         !/什么|怎么|多少|哪个|那[个天]|这个|之前|我们|的是|记得|现在|时候|可以|没有|不是|为什么|什么|那个|一下|说的|为什|么样|还是|怎么|好的|就是|觉得|这样|那样/u.test(p)
         && matches(p) && (rr >= .55 || lexical || titleMatches(p)));
-    const topic = explicitTopic || pairSupport || (pool && structuredSupport(text,item.heading_full || '',currentQuery,rank,item.parts))
-      || current.some(t => !GENERIC_TITLE_TERMS.has(t) && (matches(t) || titleMatches(t)))
-      || strong || (multiple && supports) || (titled && lexical);
+    const topic = topicExplicit || pairSupport || (pool && structuredSupport(text,item.heading_full || '',topicQuery,rank,item.parts,pool))
+      || topicCurrent.some(t => !GENERIC_TITLE_TERMS.has(t) && (matches(t) || titleMatches(t)))
+      || topicStrong || (topicMultiple && topicSupports) || (topicTitled && lexical);
     const corroborated = corroborates(text, currentQuery, item.parts, fullHeading)
       || (lexical && cos >= .55 && hits.length > 0);
     const legacyLookup = !pool && options.activeLookup && rank <= 2 && rr >= .65
@@ -326,7 +392,7 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
       } else if (!indexOnly && !casual && bCount < 4 && !item.homonym_only && rr >= .45 && topic && asking) {
         tier = 'B';
         bCount += 1;
-      } else if (!casual && intent >= 3 && rr >= .45 && rank <= 3 && (item.subject || item.heading || item.source)) {
+      } else if (!casual && !suppressTierC && intent >= 3 && rr >= .45 && rank <= 3 && (item.subject || item.heading || item.source)) {
         tier = 'C';
       }
     } else if (rrFastPass || (!indexOnly && item.parts?.c1 && degraded) || (!indexOnly && (casual
@@ -350,7 +416,7 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
         || (rank <= 2 && grounded && multiple && !hasVector))) {
       tier = 'B';
       bCount += 1;
-    } else if (!casual && intent >= 3 && rank <= 3 && cos >= 0.45 && (item.subject || item.heading || item.source)) {
+    } else if (!casual && !suppressTierC && intent >= 3 && rank <= 3 && cos >= 0.45 && (item.subject || item.heading || item.source)) {
       tier = 'C';
     }
     if (tier) {

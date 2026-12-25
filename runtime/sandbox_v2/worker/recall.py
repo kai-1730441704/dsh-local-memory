@@ -92,6 +92,7 @@ def handle_recall_prewarm(self, params):
     deadline = time.monotonic() + 2.0
     capture = {
         "query_embedding": None,
+        "embed_mode": "auto",
         "rerank_scores": {},
         "rerank_margins": {},
         "rerank_temp": None,
@@ -105,7 +106,12 @@ def handle_recall_prewarm(self, params):
                 or (self.supervisor and self.supervisor.ready("embed"))
             ):
                 try:
-                    vector = embedder.embed([query], kind="query", deadline=deadline)[0]
+                    try:
+                        vector = embedder.embed([query], kind="query", task_mode="auto", deadline=deadline)[0]
+                    except TypeError as exc:
+                        if "task_mode" not in str(exc):
+                            raise
+                        vector = embedder.embed([query], kind="query", deadline=deadline)[0]
                     if len(vector) and all(map(math.isfinite, vector)) and any(vector):
                         capture["query_embedding"] = list(map(float, vector))
                 except (core_text.BackendUnavailable, TimeoutError, IndexError, TypeError, ValueError):
@@ -256,6 +262,8 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
                     current_user_text=current,
                     retrieval_profile=profile,
                     count_gray=not self._no_trace(params) and not shielded,
+                    no_trace=self._no_trace(params),
+                    shielded=shielded,
                     use_prewarm=(
                         local
                         and not shielded
@@ -358,7 +366,7 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
         match = retrieval.literal_hit if profile == "v2_safe" else retrieval.c1.literal_hit
         cold_matches = [c for c in cold_matches if match(query, (c.get("subject") or "") + " " + (c.get("text") or ""))]
     if purpose == "active":
-        items, cold_matches = items[:5], cold_matches[:3]
+        items, cold_matches = items[:min(top_k, 8)], cold_matches[:3]
     binding = {}
     session_auth = self.queue._policy(self._conn, session).get("authVersion") if session else None
     auth_version = params.get("authVersion")

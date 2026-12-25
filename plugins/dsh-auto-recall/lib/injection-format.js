@@ -62,9 +62,121 @@ export function formatAttributionStamp(item, { includeTier = false, zone } = {})
   return `[${[date, actor, prov, tier].filter(Boolean).join('|')}]`;
 }
 
-function fuzzyOwnerTime(saidAt, nowMs) {
-  const day = ownerDate(saidAt);
-  const today = ownerDate(nowMs);
+function toEpochMs(raw) {
+  if (raw == null || raw === '') return null;
+  if (raw instanceof Date) {
+    const t = raw.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw < TIME_POLICY.millisecondThreshold ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return null;
+    if (/^\d+(?:\.\d+)?$/u.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < TIME_POLICY.millisecondThreshold ? n * 1000 : n;
+    }
+    const parsed = Date.parse(s);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+export function itemTimestampMs(item) {
+  return toEpochMs(item?.observed_at) ?? toEpochMs(item?.said_at);
+}
+
+function formatResolvedShort(value, zone) {
+  if (value == null || value === '') return '';
+  if (typeof value === 'object') {
+    const raw = value.anchor ?? value.date ?? value.iso ?? value.resolved ?? value.value ?? value.min ?? value.start;
+    return formatResolvedShort(raw, zone);
+  }
+  const fromOwner = formatShortDate(value, zone);
+  if (fromOwner) return fromOwner;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    const ym = /^(\d{4})-(\d{2})$/u.exec(s);
+    if (ym) {
+      const month = SHORT_MONTHS[Number(ym[2]) - 1];
+      return month ? `${ym[1].slice(2)}${month}` : '';
+    }
+    if (/^\d{2}(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\d{1,2}$/u.test(s)) return s;
+  }
+  return '';
+}
+
+function formatResolvedDatesTag(resolvedDates, zone) {
+  if (resolvedDates == null) return '';
+  const rawList = Array.isArray(resolvedDates) ? resolvedDates : [resolvedDates];
+  const unique = [];
+  for (const entry of rawList) {
+    const short = formatResolvedShort(entry, zone);
+    if (short && !unique.includes(short)) unique.push(short);
+    if (unique.length >= 2) break;
+  }
+  return unique.length ? `[≈${unique.join(',')}]` : '';
+}
+
+function clippedPhotoTag(origText, renderedLine) {
+  const raw = String(origText || '');
+  if (!raw) return '';
+  const found = [...raw.matchAll(/\[Photo:[^\r\n\]]+\]/giu)];
+  if (!found.length) return '';
+  const tag = found.at(-1)[0].replace(/\s+/gu, ' ').trim();
+  if (!tag || renderedLine.toLowerCase().includes(tag.toLowerCase())) return '';
+  const chars = [...tag];
+  return chars.length > 120 ? `${chars.slice(0, 118).join('').trimEnd()}…]` : tag;
+}
+
+function extractPrevTurn(item) {
+  if (!item || typeof item !== 'object') return null;
+  let raw = null;
+  if (item.prev_turn != null) {
+    raw = typeof item.prev_turn === 'string' ? { text: item.prev_turn } : item.prev_turn;
+  } else if (Array.isArray(item.sibling_context)) {
+    raw = item.sibling_context.find((entry) => (
+      entry && typeof entry === 'object' && !entry.continuity
+      && (entry.role === 'prev' || entry.relation === 'prev' || entry.dir === 'prev')
+      && String(entry.text || entry.snippet || '').trim()
+    )) || null;
+  } else if (item.sibling_context && typeof item.sibling_context === 'object' && item.sibling_context.prev) {
+    const prev = item.sibling_context.prev;
+    raw = typeof prev === 'string' ? { text: prev } : prev;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const full = String(raw.text || raw.snippet || '').replace(/\s+/gu, ' ').trim();
+  if (!full) return null;
+  let speaker = sanitizeSpeaker(raw.speaker || raw.actor || '');
+  let body = full.replace(/^\[D\d+:\d+\]\s*(?:\([^)]{1,48}\)\s*)?/u, '').trim() || full;
+  if (speaker) {
+    const escaped = speaker.replace(/[.*+?^$()|[\]\\]/gu, '\\$&');
+    body = body.replace(new RegExp(`^(?:\\([^)]{1,48}\\)\\s*)?${escaped}\\s*[:：]\\s*`, 'iu'), '').trim() || body;
+  } else {
+    const m = /^(?:\([^)]{1,48}\)\s*)?([A-Za-z\p{Script=Han}][A-Za-z0-9\p{Script=Han} ._-]{0,23})[:：]\s+(.+)$/u.exec(body);
+    if (m && !/^https?$/iu.test(m[1])) {
+      speaker = sanitizeSpeaker(m[1]);
+      body = m[2].trim();
+    }
+  }
+  const chars = [...body];
+  const tail = chars.length > 64 ? `…${chars.slice(-63).join('').trimStart()}` : body;
+  return { entry: raw, speaker, tail, text: body };
+}
+
+function appendToPrimaryLine(line, addition) {
+  const nl = line.indexOf('\n');
+  if (nl === -1) return line + addition;
+  return line.slice(0, nl) + addition + line.slice(nl);
+}
+
+function fuzzyOwnerTime(saidAt, nowMs, zone) {
+  const day = ownerDate(saidAt, zone);
+  const today = ownerDate(nowMs, zone);
   if (!day || !today) return '';
   const diffDays = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / TIME_POLICY.dayMs);
   if (!Number.isFinite(diffDays) || diffDays <= 0) return '';
@@ -92,6 +204,7 @@ function formatBody(text) {
 export function formatBoundedInjection(items, {
   compact, maxTokens, plan = {}, active, currentQuestion = '', evidenceGated, sourceFollowups, fallback = false,
   compressed = false, correctionCue = '', conversationMode, association = false, injectBudgetRatio, recentIds,
+  zone, lang,
 }) {
   let cueText = '';
   const cleanedCue = String(correctionCue || '').trim();
@@ -127,6 +240,12 @@ export function formatBoundedInjection(items, {
     S4: '【记忆检索提示】自动检索未找到可靠片段。无法确认时请如实说明。',
   };
   const resolveHeader = (state, hasStamped) => {
+    if (lang === 'en' && !association && conversationMode !== 'casual') {
+      if (state === 'S1') return 'Memory: oldest first; dates from row; h/q/i not fact; wrong speaker or omitted unverified; list all.';
+      if (state === 'S2') return 'Memory (partial): oldest first; dates from row; h/q/i not fact; wrong speaker or omitted unverified.';
+      if (state === 'S3') return 'Memory index: titles only, do not infer missing details.';
+      return 'Memory: no reliable match found; state unverified if unsure.';
+    }
     if ((state === 'S1' || state === 'S2') && hasStamped) {
       if (association) return modeHeader(conversationMode, state, true);
       if (conversationMode === 'explicit_recall') {
@@ -153,19 +272,19 @@ export function formatBoundedInjection(items, {
     resolveHeader(state, hasStamped),
     help(state),
   ].filter(Boolean).join('\n');
-  const isStamped = (item) => item.tier !== 'C' && Boolean(formatAttributionStamp(item, { includeTier: true }));
+  const isStamped = (item) => item.tier !== 'C' && Boolean(formatAttributionStamp(item, { includeTier: true, zone }));
   const stateFor = (included) => !included.length ? 'S4'
     : included.every((item) => item.tier === 'C') ? 'S3'
       : included.filter((item) => item.tier !== 'C').slice(0, 2)
         .some((item) => item.tier === 'A' && item.answersCurrentTurn) ? 'S1' : 'S2';
-  const lines = [];
+  const entries = [];
   const includedItems = [];
   let usedChars = 0;
   const charBudget = Math.floor(itemBudget / 0.67);
   const fitsLine = (line, item) => {
     const next = [...includedItems, item];
     const state = stateFor(next);
-    const candidate = [header(state, next.some(isStamped)), ...lines, line].join('\n') + footer;
+    const candidate = [header(state, next.some(isStamped)), ...entries.map((e) => e.line), line].join('\n') + footer;
     return estimateTokens([candidate, cueText].filter(Boolean).join('\n')) <= maxTokens;
   };
   const { ordered, priority, updated } = correctionOrdering(items, {
@@ -188,7 +307,7 @@ export function formatBoundedInjection(items, {
     const rule = RULE_TITLE.test(title) ? `【规则标题: ${title}】 ` : '';
     const section = item.routes?.includes('linked_section') && item.source
       ? `【原文章节: ${item.source.split('/').at(-1)} › ${title}】 ` : '';
-    const stamp = item.tier === 'C' ? '' : formatAttributionStamp(item, { includeTier: true });
+    const stamp = item.tier === 'C' ? '' : formatAttributionStamp(item, { includeTier: true, zone });
     const speakerNorm = sanitizeSpeaker(item.speaker).toLowerCase();
     const titleNorm = title.toLowerCase();
     const textLead = String(item.text || '').trim().slice(0, title.length + 4).toLowerCase();
@@ -200,16 +319,20 @@ export function formatBoundedInjection(items, {
       : stamp ? `- ${stamp} ${corrTag}${rule || section || (showTitle ? `${title}：` : '')}`
         : compact ? rule || `[${title}] `
           : `- [${tag}] ${rule || section || (item.subject ? `${title}：` : '')}`;
-    const status = priority.has(item) ? '【纠错优先 · 冲突时以本条为准】 '
+    const baseStatus = priority.has(item) ? '【纠错优先 · 冲突时以本条为准】 '
       : updated.has(item) ? '[留意已被纠错更新] ' : '';
+    const supersededBy = item.superseded_by != null && item.superseded_by !== false
+      ? String(item.superseded_by).replace(/[\r\n\[\]]+/gu, '').trim() : '';
+    const supTag = supersededBy ? `[旧→#${supersededBy}] ` : '';
+    const status = baseStatus + supTag;
     const canFuzzy = allowFuzzyTime
       && item.tier !== 'C'
       && item.zone !== 'work'
       && item.kind !== 'hot'
       && item.kind !== 'correction'
       && item.source_kind !== 'skill'
-      && !(stamp && formatShortDate(item.observed_at));
-    const fuzzyTime = canFuzzy ? fuzzyOwnerTime(item.said_at, nowMsForTime) : '';
+      && !(stamp && formatShortDate(item.observed_at, zone));
+    const fuzzyTime = canFuzzy ? fuzzyOwnerTime(item.said_at, nowMsForTime, zone) : '';
     const timeTag = fuzzyTime ? `(${fuzzyTime}) ` : '';
     const prefix = status + label + timeTag;
     const qualifier = !stamp && item.tier === 'B' ? '（待确认）' : '';
@@ -249,7 +372,12 @@ export function formatBoundedInjection(items, {
     if ([...line].length + usedChars + overhead + 1 > charBudget) continue;
     let renderedSibling;
     if (item.tier !== 'C') {
-      const sibling = siblingEntries(item.sibling_context).find((entry) => (
+      const nonPrevSiblings = item.sibling_context && typeof item.sibling_context === 'object' && !Array.isArray(item.sibling_context)
+        ? siblingEntries({ next: item.sibling_context.next, summary: item.sibling_context.summary })
+        : siblingEntries(item.sibling_context).filter((entry) => (
+          entry.role !== 'prev' && entry.relation !== 'prev' && entry.dir !== 'prev'
+        ));
+      const sibling = nonPrevSiblings.find((entry) => (
         !entry.continuity
         && windowOptions.currentTerms.some(evidenceMatcher(entry.text || entry.snippet))
         && !windowOptions.currentTerms.some(evidenceMatcher(window.text))
@@ -279,32 +407,87 @@ export function formatBoundedInjection(items, {
       || (item.rrFastPass === true && allowsRrFastPass(currentQuestion));
     const retained = { ...item, text: window.text, renderedSibling, excerpt, answersCurrentTurn };
     if (!fitsLine(line, retained)) continue;
-    lines.push(line);
+    const group = priority.has(item) ? 0
+      : item.kind === 'correction' ? 1
+        : item.tier === 'C' ? 3 : 2;
+    entries.push({ line, item: retained, orig: item, idx: entries.length, group, ts: itemTimestampMs(item) });
     usedChars += [...line].length + 1;
     includedItems.push(retained);
   }
   const needsFacts = /还记得|记不记得|回忆|上次|之前说|帮我查|缺少.{0,5}(?:参数|文件|信息)/u.test(currentQuestion || plan.currentQuery || plan.query)
     || plan.missingRequired === true;
   const hintState = includedItems.length || (active && needsFacts && (plan.intentScore ?? 0) >= 3) ? stateFor(includedItems) : null;
-  const renderBlock = () => hintState ? [header(hintState, includedItems.some(isStamped)), ...lines].join('\n') + footer : '';
+  const hasAnyStamped = includedItems.some(isStamped);
+  // Phase 2: render surviving items chronologically (pinned priority / [纠错] first),
+  // preserving Phase 1 hintState and falling back to relevance order if BPE edges over budget.
+  let renderEntries = entries;
+  if (entries.length > 1) {
+    const chrono = entries.toSorted((a, b) => {
+      if (a.group !== b.group) return a.group - b.group;
+      if (a.group === 2) {
+        const ta = a.ts ?? Infinity;
+        const tb = b.ts ?? Infinity;
+        if (ta !== tb) return ta - tb;
+      }
+      return a.idx - b.idx;
+    });
+    const chronoBlock = hintState
+      ? [header(hintState, hasAnyStamped), ...chrono.map((e) => e.line)].join('\n') + footer : '';
+    if (!hintState || estimateTokens([chronoBlock, cueText].filter(Boolean).join('\n')) <= maxTokens) {
+      renderEntries = chrono;
+    }
+  }
+  const renderBlock = () => hintState
+    ? [header(hintState, hasAnyStamped), ...renderEntries.map((e) => e.line)].join('\n') + footer : '';
   const block = renderBlock();
   const baseText = estimateTokens([block, cueText].filter(Boolean).join('\n')) <= maxTokens ? block : '';
   let text = [baseText, cueText].filter(Boolean).join('\n');
   // Spend only spare tokens after evidence and disclosure labels are packed.
   if (baseText) {
     const suffix = text.slice(baseText.length);
-    for (const [i, item] of includedItems.entries()) {
-      if (!needsAgeNote(item, nowMsForTime)) continue;
-      const original = lines[i];
-      lines[i] += '（此前记下，若有变动以现在为准）';
+    const tryUpdate = (entry, nextLine) => {
+      if (!nextLine || nextLine === entry.line) return false;
+      const original = entry.line;
+      entry.line = nextLine;
       const candidate = renderBlock() + suffix;
-      if (estimateTokens(candidate) <= maxTokens) text = candidate;
-      else lines[i] = original;
+      if (estimateTokens(candidate) <= maxTokens) {
+        text = candidate;
+        return true;
+      }
+      entry.line = original;
+      return false;
+    };
+    for (const entry of entries) {
+      const { item, orig } = entry;
+      if (orig.tier !== 'C' && !association) {
+        const resolvedTag = formatResolvedDatesTag(orig.resolved_dates, zone);
+        if (resolvedTag && !entry.line.includes(resolvedTag)) {
+          tryUpdate(entry, appendToPrimaryLine(entry.line, ` ${resolvedTag}`));
+        }
+        if (item.excerpt) {
+          const photoTag = clippedPhotoTag(orig.text, entry.line);
+          if (photoTag) {
+            tryUpdate(entry, appendToPrimaryLine(entry.line, ` ${photoTag}`));
+          }
+        }
+        if (!compressed && !item.renderedSibling) {
+          const prev = extractPrevTurn(orig);
+          if (prev) {
+            const extra = prev.speaker ? `\n  ‹${prev.speaker}: ${prev.tail}` : `\n  ‹${prev.tail}`;
+            if (tryUpdate(entry, entry.line + extra)) {
+              item.renderedSibling = { ...prev.entry, role: 'prev', text: prev.text };
+            }
+          }
+        }
+      }
+      if (needsAgeNote(item, nowMsForTime)) {
+        tryUpdate(entry, entry.line + '（此前记下，若有变动以现在为准）');
+      }
     }
   }
   return {
     text: guardContextText(text),
-    includedItems: baseText ? includedItems : [],
+    includedItems: baseText ? renderEntries.map((e) => e.item) : [],
     tokens: estimateTokens(text),
     hintState: baseText && text ? hintState : null,
   };

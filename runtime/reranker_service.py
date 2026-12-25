@@ -25,10 +25,25 @@ STRICT_ATTR_INSTRUCT = (
     "Answer yes only if the Document directly answers the Query "
     "with the exact same person, entity, and specific aspect."
 )
+INFER_TRAIT_INSTRUCT = (
+    "Answer yes if the Document reveals tastes, values, habits, or goals "
+    "of the same person supporting this inference."
+)
+PARTIAL_FACT_INSTRUCT = (
+    "Answer yes if the Document adds even one item, photo clue, or fact "
+    "for the Query, even if other items are missing."
+)
+TEMPORAL_CLUE_INSTRUCT = (
+    "Answer yes if the Document dates the queried event, including "
+    "relative times tied to its header date or event order."
+)
 INSTRUCTS = {
     "default": DEFAULT_INSTRUCT,
     "clue": C1_INSTRUCT,
     "strict_attr": STRICT_ATTR_INSTRUCT,
+    "infer_trait": INFER_TRAIT_INSTRUCT,
+    "partial_fact": PARTIAL_FACT_INSTRUCT,
+    "temporal_clue": TEMPORAL_CLUE_INSTRUCT,
 }
 
 TEMP = 2.5

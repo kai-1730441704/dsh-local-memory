@@ -7,10 +7,11 @@ import {
 } from './limits.js';
 import { answerWindow, retainedBody } from '../window.js';
 import { withProvenance } from './hot-ranking.js';
-import { formatAttributionStamp, guardContextText } from './injection-format.js';
+import { formatAttributionStamp, guardContextText, itemTimestampMs } from './injection-format.js';
 import { estimateTokens, hasExactQwenTokenizer } from './qwen-tokens.js';
 
 const STRIPPED_RENDER_FIELDS = new Set(['elapsedMs', 'privacy', 'zone', 'write_actor']);
+const SEARCH_NOTE = 'old→new;rel-date=row;h/q/i≠fact;wrong-speaker/omitted→unverified;list all';
 
 function serializeForModel(value) {
   return guardContextText(
@@ -18,13 +19,32 @@ function serializeForModel(value) {
   );
 }
 
-const protectedText = /否|不|没|别|除非|只有|如果|但|条件|更正|截止|\d{4}[-年/]|假设|引用/iu;
+const protectedText = /否|不|没|别|除非|只有|如果|但|条件|更正|截止|\d{4}[-年/]|假设|引用|\b(?:not|no|never|unless|except|only|if|but|correction|updated|hypothetical|quoted)\b|n['’]t\b|\[Photo:/iu;
 
-function safeOmission(_item, compact, fragment, offset) {
-  if (offset < 0) return false;
-  const before = compact.slice(0, offset);
-  const after = compact.slice(offset + fragment.length);
-  return !protectedText.test(before + after);
+function compactWithMap(text) {
+  let compact = '';
+  const map = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (!/\s/u.test(text[i])) {
+      compact += text[i];
+      map.push(i);
+    }
+  }
+  return { compact, map };
+}
+
+function safeOmission(_item, original, map, fragmentLen, offset) {
+  if (offset < 0 || fragmentLen <= 0 || offset + fragmentLen > map.length) return false;
+  const rawStart = map[offset];
+  const rawEnd = map[offset + fragmentLen - 1] + 1;
+  const before = original.slice(0, rawStart);
+  const after = original.slice(rawEnd);
+  return !protectedText.test(before) && !protectedText.test(after);
+}
+
+function isPinnedCorrection(meta, entry) {
+  return meta?.kind === 'correction'
+    || /^(?:\[[^\]\r\n]+\]\s*)?(?:\[纠错\]|【纠错优先)/u.test(String(entry?.text || ''));
 }
 
 function applySearchStamp(meta, text, stamp) {
@@ -39,15 +59,18 @@ function applySearchStamp(meta, text, stamp) {
 
 export function boundedSearch(result, tokens = false, options = {}) {
   const metaByEntry = new WeakMap();
-  const clean = entries => (entries || []).filter(x => x?.text?.trim()).flatMap(x => {
+  const clean = entries => (entries || []).filter(x => x?.text?.trim()).flatMap((x, order) => {
     const orig = x?.id != null ? options.originals?.get(x.id) : null;
     const meta = orig
       ? {
         ...orig,
         ...x,
         observed_at: orig.observed_at ?? x.observed_at,
+        said_at: orig.said_at ?? x.said_at,
         speaker: orig.speaker ?? x.speaker,
         provenance: orig.provenance ?? x.provenance,
+        superseded_by: orig.superseded_by ?? x.superseded_by,
+        kind: orig.kind ?? x.kind,
       }
       : x;
     if (!retainedBody(meta, x.text, options)) return [];
@@ -55,28 +78,37 @@ export function boundedSearch(result, tokens = false, options = {}) {
     const {
       privacy: _p, zone: _z, write_actor: _w,
       observed_at: _o, speaker: _s, provenance: _pr,
+      superseded_by: _sb,
       ...pub
     } = x;
     const rawText = String(x.text);
-    const entry = { ...pub, text: applySearchStamp(meta, rawText, stamp), excerpt: Boolean(x.excerpt) };
-    metaByEntry.set(entry, { rawText, meta, stamp });
+    const supVal = meta.superseded_by ?? x.sup;
+    const hasSup = supVal != null && supVal !== '' && supVal !== false;
+    const entry = {
+      ...pub,
+      ...(hasSup ? { sup: supVal } : {}),
+      text: applySearchStamp(meta, rawText, stamp),
+      excerpt: Boolean(x.excerpt),
+    };
+    metaByEntry.set(entry, { rawText, meta, stamp, ts: itemTimestampMs(meta), order });
     return [entry];
   });
   const live = clean(result?.evidence).slice(0, ACTIVE_RESULT_LIMIT);
   const cold = clean(result?.coldMatches).slice(0, ACTIVE_RESULT_LIMIT);
   const evidence = [];
   const coldMatches = [];
-  const serialize = () => serializeForModel({
+  const serialize = (withNote = false) => serializeForModel({
     status: evidence.length || coldMatches.length ? 'found' : 'no_match',
     ...(result?.requestId != null && { requestId: result.requestId }),
     ...(Array.isArray(result?.evidence) && { evidence }),
     ...(Array.isArray(result?.coldMatches) && { coldMatches }),
+    ...(withNote ? { note: SEARCH_NOTE } : {}),
   });
-  const fits = () => {
+  const fits = (withNote = false) => {
     const multi = evidence.length > 3;
     const maxBytes = multi ? ACTIVE_MULTI_MAX_UTF8_BYTES : LIMIT;
     const maxTokens = multi ? ACTIVE_MULTI_MAX_TOKENS : ACTIVE_RENDER_MAX_TOKENS;
-    const json = serialize();
+    const json = serialize(withNote);
     return Buffer.byteLength(json) <= maxBytes
       && (tokens !== true || !hasExactQwenTokenizer() || estimateTokens(json) <= maxTokens);
   };
@@ -94,7 +126,7 @@ export function boundedSearch(result, tokens = false, options = {}) {
       const metadata = info ? info.meta : { ...head };
       const stamp = info ? info.stamp : '';
       const originalItem = { ...metadata, text: original };
-      const compact = original.replace(/\s+/gu, '');
+      const { compact, map } = compactWithMap(original);
       const window = answerWindow(
         originalItem,
         original,
@@ -102,7 +134,7 @@ export function boundedSearch(result, tokens = false, options = {}) {
         part => {
           const fragment = part.text.replace(/\s+/gu, '');
           const offset = compact.indexOf(fragment);
-          if (!safeOmission(metadata, compact, fragment, offset)) return false;
+          if (!safeOmission(metadata, original, map, fragment.length, offset)) return false;
           head.text = applySearchStamp(metadata, part.text, stamp);
           head.excerpt = true;
           return fits();
@@ -117,7 +149,27 @@ export function boundedSearch(result, tokens = false, options = {}) {
     }
     break;
   }
-  const rendered = serialize();
+  if (evidence.length > 1) {
+    const prevOrder = evidence.slice();
+    evidence.sort((a, b) => {
+      const ia = metaByEntry.get(a);
+      const ib = metaByEntry.get(b);
+      const pinA = isPinnedCorrection(ia?.meta, a) ? 0 : 1;
+      const pinB = isPinnedCorrection(ib?.meta, b) ? 0 : 1;
+      if (pinA !== pinB) return pinA - pinB;
+      if (pinA === 1) {
+        const ta = ia?.ts ?? Infinity;
+        const tb = ib?.ts ?? Infinity;
+        if (ta !== tb) return ta - tb;
+      }
+      return (ia?.order ?? 0) - (ib?.order ?? 0);
+    });
+    if (!fits()) {
+      evidence.splice(0, evidence.length, ...prevOrder);
+    }
+  }
+  const includeNote = (evidence.length > 0 || coldMatches.length > 0) && fits(true);
+  const rendered = serialize(includeNote);
   const value = JSON.parse(rendered);
   const survivingIds = (value.evidence || []).map(item => item.id);
   const archiveIds = (value.coldMatches || []).map(item => item.archive_id);

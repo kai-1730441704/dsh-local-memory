@@ -674,3 +674,748 @@ test('dsh-auto-recall: injection-format attribution stamps, epistemic guardrail,
   assert.match(priCorr.text, /【纠错优先 · 冲突时以本条为准】 - \[23May20\|user\|d\|A\] 主服务器 Redis 端口：生产环境端口改为 16379/u);
   assert.doesNotMatch(priCorr.text, /\[纠错\]/u);
 });
+
+test('dsh-auto-recall: evidence Phase 2A Cat 5 precision guard (#17)', async () => {
+  const evidence = await importFile(path.join(AUTO_RECALL_DIR, 'evidence.js'));
+
+  const baseItem = {
+    id: 'chunk:cat5',
+    mem_id: 301,
+    subject: 'Melanie',
+    heading: 'Session 4',
+    text: 'Melanie went hiking with friends near the river last Sunday.',
+    retrieval_rank: 1,
+    routes: ['vector', 'fts'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.70,
+      cos: 0.62,
+      fts: 0.40,
+      rr_evidence: { best: 0.70, best_other_source: 0.65, pool_size: 8 },
+    },
+  };
+
+  // (a1) veto_dominated === true rejects outright (both top-level rr_evidence and parts.rr_evidence).
+  const vetoTop = evidence.gradeRecallItems(
+    [{ ...baseItem, rr_evidence: { ...baseItem.parts.rr_evidence, veto_dominated: true } }],
+    'What instruments does Melanie play?',
+    'What instruments does Melanie play?',
+    { intent: 3 },
+  );
+  assert.equal(vetoTop.items.length, 0);
+  assert.equal(vetoTop.rejectedReasons.veto_dominated, 1);
+
+  const vetoParts = evidence.gradeRecallItems(
+    [{
+      ...baseItem,
+      text: 'Melanie plays acoustic guitar and violin.',
+      parts: { ...baseItem.parts, rr: 0.92, rr_evidence: { best: 0.92, best_other_source: 0.30, veto_dominated: true } },
+    }],
+    'What instruments does Melanie play?',
+    'What instruments does Melanie play?',
+    { intent: 3 },
+  );
+  assert.equal(vetoParts.items.length, 0);
+  assert.equal(vetoParts.rejectedReasons.veto_dominated, 1);
+
+  // (a2) Tier C suppression when vetoed_best_rr >= 0.50 or predicate_cov < 0.45.
+  const tierCCand = {
+    id: 'chunk:tier-c',
+    mem_id: 302,
+    subject: 'Weekend Notes',
+    heading: 'Session 2',
+    text: 'Spent the afternoon rearranging books on the shelf.',
+    retrieval_rank: 1,
+    routes: ['vector'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.52,
+      cos: 0.50,
+      fts: 0.0,
+      rr_evidence: { best: 0.52, best_other_source: 0.48, pool_size: 6 },
+    },
+  };
+  const tierCQuery = 'What instrument does Melanie play?';
+  // Baseline without vetoed_best_rr / predicate_cov admits Tier C at intent >= 3.
+  const baselineC = evidence.gradeRecallItems([tierCCand], tierCQuery, tierCQuery, { intent: 3 });
+  assert.equal(baselineC.items.length, 1);
+  assert.equal(baselineC.items[0].tier, 'C');
+
+  // Suppressed at vetoed_best_rr === 0.50; still allowed at 0.49.
+  const blockedVetoRr = evidence.gradeRecallItems(
+    [{ ...tierCCand, rr_evidence: { ...tierCCand.parts.rr_evidence, vetoed_best_rr: 0.50 } }],
+    tierCQuery,
+    tierCQuery,
+    { intent: 3 },
+  );
+  assert.equal(blockedVetoRr.items.length, 0);
+  const allowedVetoRr = evidence.gradeRecallItems(
+    [{ ...tierCCand, rr_evidence: { ...tierCCand.parts.rr_evidence, vetoed_best_rr: 0.49 } }],
+    tierCQuery,
+    tierCQuery,
+    { intent: 3 },
+  );
+  assert.equal(allowedVetoRr.items.length, 1);
+  assert.equal(allowedVetoRr.items[0].tier, 'C');
+
+  // Suppressed at predicate_cov < 0.45; still allowed at 0.45.
+  const blockedPred = evidence.gradeRecallItems(
+    [{ ...tierCCand, rr_evidence: { ...tierCCand.parts.rr_evidence, predicate_cov: 0.44 } }],
+    tierCQuery,
+    tierCQuery,
+    { intent: 3 },
+  );
+  assert.equal(blockedPred.items.length, 0);
+  const allowedPred = evidence.gradeRecallItems(
+    [{ ...tierCCand, rr_evidence: { ...tierCCand.parts.rr_evidence, predicate_cov: 0.45 } }],
+    tierCQuery,
+    tierCQuery,
+    { intent: 3 },
+  );
+  assert.equal(allowedPred.items.length, 1);
+  assert.equal(allowedPred.items[0].tier, 'C');
+
+  // (a3) Actor-stripped topic prevents queried actor name alone from satisfying topic.
+  const actorQuery = 'What instruments does Melanie play?';
+  // Without queried_actors (legacy), "melanie" satisfies topic and admits Tier A.
+  const legacyActor = evidence.gradeRecallItems([baseItem], actorQuery, actorQuery, { intent: 3 });
+  assert.equal(legacyActor.items.length, 1);
+  assert.equal(legacyActor.items[0].tier, 'A');
+
+  // With queried_actors: ['Melanie'] and predicate_cov: 0, unrelated Melanie turn is rejected.
+  const strippedActor = evidence.gradeRecallItems(
+    [{
+      ...baseItem,
+      rr_evidence: { ...baseItem.parts.rr_evidence, queried_actors: ['Melanie'], predicate_cov: 0.0 },
+    }],
+    actorQuery,
+    actorQuery,
+    { intent: 3 },
+  );
+  assert.equal(strippedActor.items.length, 0);
+
+  // Same queried_actors still admits when an actual predicate term ("instruments") matches.
+  const predicateMatch = evidence.gradeRecallItems(
+    [{
+      ...baseItem,
+      text: 'Melanie plays several instruments including violin and piano.',
+      rr_evidence: { ...baseItem.parts.rr_evidence, queried_actors: ['Melanie'], predicate_cov: 1.0 },
+    }],
+    actorQuery,
+    actorQuery,
+    { intent: 3 },
+  );
+  assert.equal(predicateMatch.items.length, 1);
+  assert.equal(predicateMatch.items[0].tier, 'A');
+
+  // Chinese queried_actors also excluded from Han bigram pairSupport & topic.
+  const zhActorQuery = '小明最喜欢什么乐器？';
+  const zhUnrelated = {
+    ...baseItem,
+    id: 'chunk:zh-actor',
+    subject: '小明',
+    text: '小明周末去公园散步拍照了。',
+    parts: {
+      c1: true,
+      rr: 0.68,
+      cos: 0.56,
+      fts: 0.40,
+      rr_evidence: { best: 0.68, best_other_source: 0.62, queried_actors: ['小明'], predicate_cov: 0.0 },
+    },
+  };
+  assert.equal(evidence.gradeRecallItems([zhUnrelated], zhActorQuery, zhActorQuery, { intent: 3 }).items.length, 0);
+});
+
+test('dsh-auto-recall: injection-format Phase 2A TZ parity, chronological S1, spare context, and liveliness guardrail (#18)', async () => {
+  const fmt = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'injection-format.js'));
+  const render = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'search-render.js'));
+
+  // (b1) TZ parity between injection-format and search-render across midnight boundary.
+  const tsBoundary = Date.parse('2023-05-18T22:30:00Z') / 1000; // 23May18 in UTC, 23May19 in Asia/Shanghai
+  const tzItem = {
+    id: 'tz:1', mem_id: 401, kind: 'fact', subject: 'Pottery', tier: 'A',
+    text: 'Caroline fired a celadon bowl in the studio kiln.',
+    observed_at: tsBoundary, speaker: 'Caroline', provenance: 'd',
+    parts: { rr: 0.90, cos: 0.82, c1: true },
+  };
+  const tzPlan = { query: 'celadon bowl', currentQuery: 'celadon bowl', intentScore: 3 };
+  const injUtc = fmt.formatBoundedInjection([tzItem], { maxTokens: 500, plan: tzPlan, currentQuestion: 'celadon bowl?', zone: 'UTC' });
+  const injSh = fmt.formatBoundedInjection([tzItem], { maxTokens: 500, plan: tzPlan, currentQuestion: 'celadon bowl?', zone: 'Asia/Shanghai' });
+  const searchUtc = render.boundedSearch({
+    status: 'found',
+    evidence: [{ id: 'tz:1', text: tzItem.text, rank: 1, tier: 'A', excerpt: false }],
+  }, true, { originals: new Map([['tz:1', tzItem]]), zone: 'UTC' });
+  assert.match(injUtc.text, /\[23May18\|Caroline\|d\|A\]/u);
+  assert.match(injSh.text, /\[23May19\|Caroline\|d\|A\]/u);
+  assert.ok(searchUtc.value.evidence[0].text.startsWith('[23May18|Caroline|d] '));
+
+  // (b2) Two-phase chronological rendering preserves Phase 1 S1 hintState and pins priority / [纠错] first.
+  const tsMay10 = Date.parse('2023-05-10T12:00:00Z') / 1000;
+  const tsMay12 = Date.parse('2023-05-12T12:00:00Z') / 1000;
+  const tsMay25 = Date.parse('2023-05-25T12:00:00Z') / 1000;
+  const tsMay28 = Date.parse('2023-05-28T12:00:00Z') / 1000;
+  const chronoItems = [
+    {
+      id: 'ch:new-a', mem_id: 410, kind: 'fact', subject: 'Studio', tier: 'A', retrieval_rank: 1,
+      text: 'Caroline moved her ceramics wheel to the new east studio.',
+      observed_at: tsMay25, speaker: 'Caroline', provenance: 'd',
+      parts: { rr: 0.93, cos: 0.85, c1: true },
+    },
+    {
+      id: 'ch:old-b', mem_id: 411, kind: 'fact', subject: 'Studio', tier: 'B', retrieval_rank: 2,
+      text: 'Caroline started testing ceramics wheel motors in the garage.',
+      observed_at: tsMay10, speaker: 'Caroline', provenance: 'd',
+      superseded_by: 410,
+      parts: { rr: 0.72, cos: 0.70, c1: true },
+    },
+    {
+      id: 'ch:mid-b', mem_id: 412, kind: 'fact', subject: 'Studio', tier: 'B', retrieval_rank: 3,
+      text: 'Caroline ordered stoneware clay for her ceramics wheel.',
+      observed_at: tsMay12, speaker: 'Caroline', provenance: 'd',
+      parts: { rr: 0.68, cos: 0.66, c1: true },
+    },
+  ];
+  const chronoPlan = { query: 'Caroline ceramics wheel', currentQuery: 'Caroline ceramics wheel', intentScore: 3 };
+  const chronoRes = fmt.formatBoundedInjection(chronoItems, {
+    maxTokens: 600, plan: chronoPlan, currentQuestion: 'Where is Caroline ceramics wheel?', zone: 'UTC',
+  });
+  // Top relevance item is Tier A answering current turn -> MUST remain S1 even though it renders 3rd chronologically!
+  assert.equal(chronoRes.hintState, 'S1');
+  const idxMay10 = chronoRes.text.indexOf('23May10');
+  const idxMay12 = chronoRes.text.indexOf('23May12');
+  const idxMay25 = chronoRes.text.indexOf('23May25');
+  assert.ok(idxMay10 > 0 && idxMay12 > idxMay10 && idxMay25 > idxMay12, `Expected May10 < May12 < May25 in:\n${chronoRes.text}`);
+  // Supersession marker [旧→#410] emitted on superseded item.
+  assert.match(chronoRes.text, /\[旧→#410\]/u);
+
+  // Pinned priority correction stays ahead of older facts even when correction timestamp is newest.
+  const withCorr = fmt.formatBoundedInjection([
+    ...chronoItems,
+    {
+      id: 'ch:corr', mem_id: 413, kind: 'correction', subject: 'Studio', tier: 'A', retrieval_rank: 1,
+      text: 'Actually Caroline moved her ceramics wheel to the west studio.',
+      observed_at: tsMay28, speaker: 'Caroline', provenance: 'd',
+      parts: { rr: 0.95, cos: 0.88, c1: true },
+    },
+  ], {
+    maxTokens: 700, plan: chronoPlan, currentQuestion: 'Where is Caroline ceramics wheel?', evidenceGated: true, zone: 'UTC',
+  });
+  assert.ok(withCorr.text.indexOf('23May28') < withCorr.text.indexOf('23May10'));
+
+  // (b3) Spare-budget context pass: prev_turn (without lexical overlap), clipped [Photo:...], and resolved_dates.
+  const longWithPhoto = 'Caroline finished glazing the tall celadon tea bowl at the studio. '
+    + 'She described the kiln firing curve in detail across several hours of careful temperature checks. '.repeat(7)
+    + '[Photo: handmade celadon tea bowl on oak table]';
+  const spareItem = {
+    id: 'sp:1', mem_id: 420, kind: 'fact', subject: 'Kiln', tier: 'A',
+    text: longWithPhoto,
+    observed_at: tsMay10, speaker: 'Caroline', provenance: 'd',
+    resolved_dates: ['2023-05-07'],
+    sibling_context: [{
+      role: 'prev',
+      speaker: 'Melanie',
+      text: 'Hey by the way, what did you end up firing in that big kiln yesterday afternoon?',
+    }],
+    parts: { rr: 0.92, cos: 0.84, c1: true },
+  };
+  const sparePlan = { query: 'celadon tea bowl', currentQuery: 'celadon tea bowl', intentScore: 3 };
+  const spareRes = fmt.formatBoundedInjection([spareItem], {
+    maxTokens: 500, compact: false, plan: sparePlan, currentQuestion: 'What did Caroline glaze?', zone: 'UTC',
+  });
+  assert.equal(spareRes.includedItems.length, 1);
+  assert.equal(spareRes.includedItems[0].excerpt, true);
+  assert.match(spareRes.text, /\[≈23May7\]/u);
+  assert.match(spareRes.text, /\[Photo: handmade celadon tea bowl on oak table\]/u);
+  assert.match(spareRes.text, /\n  ‹Melanie: /u);
+  const prevLine = spareRes.text.split('\n').find((l) => l.startsWith('  ‹Melanie: '));
+  assert.ok(prevLine && [...prevLine.slice('  ‹Melanie: '.length)].length <= 64);
+
+  // Also supports top-level item.prev_turn without currentTerms lexical overlap and bitemporal anchor dicts.
+  const prevTurnRes = fmt.formatBoundedInjection([{
+    ...spareItem,
+    sibling_context: undefined,
+    resolved_dates: [{ anchor: '2023-05-07', start: '2023-05-07', end: '2023-05-07', relative: true }],
+    text: 'Caroline finished glazing the celadon tea bowl.',
+    prev_turn: { speaker: 'Melanie', text: 'Did you bring anything back from the kiln yesterday?' },
+  }], { maxTokens: 500, plan: sparePlan, currentQuestion: 'What did Caroline glaze?', zone: 'UTC' });
+  assert.match(prevTurnRes.text, /\[≈23May7\]/u);
+  assert.match(prevTurnRes.text, /\n  ‹Melanie: Did you bring anything back from the kiln yesterday\?/u);
+
+  // Tight budget: primary evidence survives with ZERO eviction while spare prev_turn / [≈date] are dropped cleanly.
+  const zhPrimaryA = {
+    id: 'sp:tight-a', mem_id: 421, kind: 'fact', subject: '窑炉记录', tier: 'A',
+    text: '青瓷茶碗烧制十二小时出窑。',
+    observed_at: tsMay10, speaker: 'Caroline', provenance: 'd',
+    resolved_dates: ['2023-05-07'],
+    prev_turn: { speaker: 'Melanie', text: '昨天那批青瓷茶碗最后烧得怎么样，有没有开片或者色差？' },
+    parts: { rr: 0.92, cos: 0.84, c1: true },
+  };
+  const zhPrimaryB = {
+    id: 'sp:tight-b', mem_id: 422, kind: 'fact', subject: '釉料配方', tier: 'A',
+    text: '青瓷茶碗采用龙泉粉青釉配方。',
+    observed_at: tsMay12, speaker: 'Caroline', provenance: 'd',
+    resolved_dates: ['2023-05-11'],
+    prev_turn: { speaker: 'Melanie', text: '你这次用的是哪一种青瓷釉料配方呀？' },
+    parts: { rr: 0.88, cos: 0.80, c1: true },
+  };
+  const zhTightPlan = { query: '青瓷茶碗', currentQuery: '青瓷茶碗', intentScore: 3 };
+  const basePair = [
+    { ...zhPrimaryA, resolved_dates: undefined, prev_turn: undefined },
+    { ...zhPrimaryB, resolved_dates: undefined, prev_turn: undefined },
+  ];
+  const primaryOnly = fmt.formatBoundedInjection(basePair, {
+    maxTokens: 500, plan: zhTightPlan, currentQuestion: '青瓷茶碗记录？', zone: 'UTC',
+  });
+  const fullSpare = fmt.formatBoundedInjection([zhPrimaryA, zhPrimaryB], {
+    maxTokens: 500, plan: zhTightPlan, currentQuestion: '青瓷茶碗记录？', zone: 'UTC',
+  });
+  assert.equal(primaryOnly.includedItems.length, 2);
+  assert.ok(fullSpare.tokens > primaryOnly.tokens + 20);
+  // Find the smallest maxTokens where both primary items fit un-excerpted; verify zero primary eviction and spare prev_turn omission.
+  let tightBudget = primaryOnly.tokens;
+  while (tightBudget < fullSpare.tokens) {
+    const probe = fmt.formatBoundedInjection(basePair, {
+      maxTokens: tightBudget, plan: zhTightPlan, currentQuestion: '青瓷茶碗记录？', zone: 'UTC',
+    });
+    if (probe.includedItems.length === 2 && probe.includedItems.every((it) => !it.excerpt)) break;
+    tightBudget += 1;
+  }
+  const tightRes = fmt.formatBoundedInjection([zhPrimaryA, zhPrimaryB], {
+    maxTokens: tightBudget, plan: zhTightPlan, currentQuestion: '青瓷茶碗记录？', zone: 'UTC',
+  });
+  assert.equal(tightRes.includedItems.length, 2);
+  assert.ok(tightRes.tokens <= tightBudget);
+  assert.doesNotMatch(tightRes.text, /\n  ‹Melanie:/u);
+
+  // (b4) Opt-in lang:'en' BPE delta <= 35 tok AND default Chinese auto headers free of robotic exam directives.
+  const legacy3 = [
+    { id: 'e1', mem_id: 1, kind: 'fact', subject: 'Caroline', tier: 'A', text: 'Caroline attended a pottery workshop and made a blue mug.', parts: { rr: 0.91, cos: 0.80, c1: true } },
+    { id: 'e2', mem_id: 2, kind: 'fact', subject: 'Melanie', tier: 'B', text: 'Melanie mentioned she enjoys painting landscapes on weekends.', parts: { rr: 0.85, cos: 0.76, c1: true } },
+    { id: 'e3', mem_id: 3, kind: 'fact', subject: 'Caroline', tier: 'A', text: 'Caroline plans to adopt a rescue dog next month.', parts: { rr: 0.82, cos: 0.74, c1: true } },
+  ];
+  const stamped3 = [
+    { ...legacy3[0], observed_at: tsMay10, speaker: 'Caroline', provenance: 'd' },
+    { ...legacy3[1], observed_at: tsMay12, speaker: 'Melanie', provenance: 'q' },
+    { ...legacy3[2], observed_at: tsMay25, speaker: 'Caroline', provenance: 'd' },
+  ];
+  const enPlan = { query: 'Caroline pottery workshop', currentQuery: 'Caroline pottery workshop', intentScore: 3 };
+  for (const mode of [undefined, 'explicit_recall', 'task']) {
+    const leg = fmt.formatBoundedInjection(legacy3, { maxTokens: 500, plan: enPlan, currentQuestion: 'When did Caroline go to pottery class?', conversationMode: mode, zone: 'UTC' });
+    const en = fmt.formatBoundedInjection(stamped3, { maxTokens: 500, plan: enPlan, currentQuestion: 'When did Caroline go to pottery class?', conversationMode: mode, zone: 'UTC', lang: 'en' });
+    const delta = en.tokens - leg.tokens;
+    assert.ok(delta <= 35, `Expected lang:'en' Qwen3 BPE delta <= 35 for mode=${String(mode)}, got ${delta}`);
+    assert.match(en.text, /Memory: oldest first; dates from row; h\/q\/i not fact; wrong speaker or omitted unverified; list all\./u);
+
+    // Default Chinese auto header MUST remain free of robotic exam/legal directives.
+    const zh = fmt.formatBoundedInjection(stamped3, { maxTokens: 500, plan: enPlan, currentQuestion: 'Caroline什么时候去的陶艺课？', conversationMode: mode, zone: 'UTC' });
+    assert.doesNotMatch(zh.text, /多问全列|异主未提直说未核实|逐项枚举|未核实/u);
+  }
+});
+
+test('dsh-auto-recall: search-render Phase 2A EN protectedText, chronological survivingIds, sup, and zero-eviction note (#18)', async () => {
+  const render = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'search-render.js'));
+
+  const tsMay10 = Date.parse('2023-05-10T12:00:00Z') / 1000;
+  const tsMay25 = Date.parse('2023-05-25T12:00:00Z') / 1000;
+  const tsMay28 = Date.parse('2023-05-28T12:00:00Z') / 1000;
+
+  // (c1) English negation ("did not" / "didn't") and "[Photo:" block unsafe omission trimming.
+  const filler = Array.from({ length: 24 }, (_, i) => `Detail sentence ${i + 1} talks about ceramic clay texture in the studio.`).join(' ');
+  const negatedLong = `Caroline did not buy a kiln for her garage. ${filler} She likes pottery.`;
+  const contractionLong = `Caroline didn't attend the museum gala. ${filler} She likes pottery.`;
+  const photoLong = `Caroline likes pottery at the studio. ${filler} [Photo: blue glazed stoneware mug]`;
+  const cleanFallback = 'Caroline likes pottery and paints vases on weekends.';
+
+  const negResult = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-neg',
+    evidence: [
+      { id: 'neg:1', text: negatedLong, rank: 1, tier: 'A', excerpt: false },
+      { id: 'neg:2', text: contractionLong, rank: 2, tier: 'A', excerpt: false },
+      { id: 'photo:3', text: photoLong, rank: 3, tier: 'A', excerpt: false },
+      { id: 'clean:4', text: cleanFallback, rank: 4, tier: 'A', excerpt: false },
+    ],
+  }, true, { currentTerms: ['pottery'] });
+  assert.deepEqual(negResult.survivingIds, ['clean:4']);
+  assert.equal(negResult.value.evidence[0].id, 'clean:4');
+
+  // Word-boundary safety: words containing "not"/"no"/"but" substrings ("noticed", "piano", "button") still trim cleanly.
+  const benignLong = Array.from(
+    { length: 28 },
+    (_, i) => `Entry ${i + 1}: Caroline noticed a vintage piano near a brass button at the pottery studio.`,
+  ).join(' ');
+  const benignTrimmed = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-benign',
+    evidence: [{ id: 'benign:1', text: benignLong, rank: 1, tier: 'A', excerpt: false }],
+  }, true, { currentTerms: ['pottery', 'studio'] });
+  assert.deepEqual(benignTrimmed.survivingIds, ['benign:1']);
+  assert.equal(benignTrimmed.value.evidence[0].excerpt, true);
+
+  // (c2) Chronological sorting (pinned [纠错] first), sup field, survivingIds alignment, and idempotence.
+  const originals = new Map([
+    ['m-new', { id: 'm-new', observed_at: tsMay25, speaker: 'Caroline', provenance: 'd', kind: 'fact' }],
+    ['m-old', { id: 'm-old', observed_at: tsMay10, speaker: 'Caroline', provenance: 'd', kind: 'fact', superseded_by: 99 }],
+    ['m-corr', { id: 'm-corr', observed_at: tsMay28, speaker: 'Caroline', provenance: 'd', kind: 'correction' }],
+  ]);
+  const chronoSearch = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-chrono',
+    evidence: [
+      { id: 'm-new', text: 'Caroline moved her wheel to east studio.', rank: 1, tier: 'A', excerpt: false },
+      { id: 'm-old', text: 'Caroline kept her wheel in the garage.', rank: 2, tier: 'A', excerpt: false },
+      { id: 'm-corr', text: 'Correction: Caroline moved her wheel to west studio.', rank: 3, tier: 'A', excerpt: false },
+    ],
+  }, true, { originals, zone: 'UTC' });
+  assert.deepEqual(chronoSearch.survivingIds, ['m-corr', 'm-old', 'm-new']);
+  assert.deepEqual(chronoSearch.value.evidence.map((e) => e.id), ['m-corr', 'm-old', 'm-new']);
+  assert.equal(chronoSearch.value.evidence[1].sup, 99);
+  assert.equal(chronoSearch.value.evidence[1].superseded_by, undefined);
+  assert.equal(
+    chronoSearch.value.note,
+    'old→new;rel-date=row;h/q/i≠fact;wrong-speaker/omitted→unverified;list all',
+  );
+  // Idempotent on second render pass.
+  assert.equal(render.renderBoundedSearchResult(chronoSearch.value, true), chronoSearch.rendered);
+
+  // (c3) Tight budget omits "note" WITHOUT evicting any evidence or coldMatches item.
+  const tightPad = 'ceramic studio glaze schedule notes '.repeat(10); // ~360 B per item -> 3 items ~1310 B (<1360, +90 B note > 1360)
+  const tightSearch = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-tight',
+    evidence: [1, 2, 3].map((n) => ({
+      id: `t:${n}`,
+      text: `Row ${n}: ${tightPad}`,
+      rank: n,
+      tier: 'A',
+      excerpt: false,
+    })),
+  }, false);
+  assert.equal(tightSearch.value.evidence.length, 3);
+  assert.equal(tightSearch.value.note, undefined);
+  assert.ok(Buffer.byteLength(tightSearch.rendered) <= 1360);
+  assert.ok(Buffer.byteLength(tightSearch.rendered) > 1270);
+
+  // Empty no_match does not attach note.
+  const emptySearch = render.boundedSearch({ status: 'no_match', evidence: [] }, true);
+  assert.equal(emptySearch.value.note, undefined);
+});
+
+test('dsh-auto-recall: Phase 2A hotfixes (P0-3 active/paraphrase veto, P0-5 cross-turn sibling privacy, P2-5 prev_turn prefix)', async () => {
+  const evidence = await importFile(path.join(AUTO_RECALL_DIR, 'evidence.js'));
+  const { createPrivacy } = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'privacy.js'));
+  const fmt = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'injection-format.js'));
+
+  // (a) P0-3: activeLookup: true admits open-domain person queries even with predicate_cov=0 and queried_actors.
+  const openDomainQuery = 'What happened to Caroline?';
+  const activeItems = [
+    {
+      id: 'chunk:act-1',
+      mem_id: 501,
+      subject: 'Caroline',
+      heading: 'Session 1',
+      text: 'Caroline moved to Austin and joined an evening ceramics workshop.',
+      retrieval_rank: 1,
+      routes: ['vector', 'fts'],
+      zone: 'daily',
+      privacy: 'normal',
+      parts: {
+        c1: true,
+        rr: 0.82,
+        cos: 0.64,
+        fts: 0.40,
+        rr_evidence: {
+          best: 0.82,
+          best_other_source: 0.79,
+          vetoed_count: 0,
+          vetoed_best_rr: 0,
+          predicate_cov: 0.0,
+          queried_actors: ['Caroline'],
+        },
+      },
+    },
+    {
+      id: 'chunk:act-2',
+      mem_id: 502,
+      subject: 'Caroline',
+      heading: 'Session 2',
+      text: 'Caroline adopted a golden retriever from the local shelter.',
+      retrieval_rank: 2,
+      routes: ['vector', 'fts'],
+      zone: 'daily',
+      privacy: 'normal',
+      parts: {
+        c1: true,
+        rr: 0.79,
+        cos: 0.61,
+        fts: 0.35,
+        rr_evidence: {
+          best: 0.82,
+          best_other_source: 0.79,
+          vetoed_count: 0,
+          vetoed_best_rr: 0,
+          predicate_cov: 0.0,
+          queried_actors: ['Caroline'],
+        },
+      },
+    },
+  ];
+  const activeGraded = evidence.gradeRecallItems(
+    activeItems,
+    openDomainQuery,
+    openDomainQuery,
+    { intent: 3, activeLookup: true },
+  );
+  assert.equal(activeGraded.items.length, 2);
+  assert.ok(activeGraded.items.every((it) => it.tier === 'A'));
+
+  // activeLookup: true also bypasses veto_dominated and Tier C suppression (matching c1.py purpose="active").
+  const activeVetoBypass = evidence.gradeRecallItems(
+    [{
+      ...activeItems[0],
+      id: 'chunk:act-veto',
+      parts: {
+        ...activeItems[0].parts,
+        rr: 0.55,
+        cos: 0.52,
+        rr_evidence: {
+          best: 0.55,
+          best_other_source: 0.50,
+          veto_dominated: true,
+          vetoed_count: 1,
+          vetoed_best_rr: 0.75,
+          predicate_cov: 0.0,
+          queried_actors: ['Caroline'],
+        },
+      },
+    }],
+    openDomainQuery,
+    openDomainQuery,
+    { intent: 3, activeLookup: true },
+  );
+  assert.equal(activeVetoBypass.items.length, 1);
+
+  // (b) P0-3: auto benign paraphrase with vetoed_count=0, rr=0.74 is ADMITTED, while adversarial conflict IS REJECTED.
+  const paraQuery = '小明平时爱吃啥？';
+  const benignPara = {
+    id: 'chunk:para-ok',
+    mem_id: 503,
+    subject: '小明',
+    heading: '日常',
+    text: '小明最喜欢抹茶蛋糕',
+    retrieval_rank: 1,
+    routes: ['vector', 'fts'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.74,
+      cos: 0.65,
+      fts: 0.35,
+      rr_evidence: {
+        best: 0.74,
+        best_other_source: 0.68,
+        vetoed_count: 0,
+        vetoed_best_rr: 0.0,
+        predicate_cov: 0.0,
+        queried_actors: ['小明'],
+      },
+    },
+  };
+  const paraGraded = evidence.gradeRecallItems([benignPara], paraQuery, paraQuery, { intent: 3 });
+  assert.equal(paraGraded.items.length, 1);
+  assert.equal(paraGraded.items[0].tier, 'A');
+
+  // Auto corroborated positive item (vetoed_count=0, rr>=0.72, cos>=0.68) is not dropped by suppressTierC even with predicate_cov=0.
+  const corroboratedTierC = {
+    id: 'chunk:para-tierc',
+    mem_id: 504,
+    subject: '饮食偏好',
+    heading: '日常',
+    text: '最喜欢抹茶蛋糕和草莓慕斯。',
+    retrieval_rank: 1,
+    routes: ['vector'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.74,
+      cos: 0.70,
+      fts: 0.0,
+      rr_evidence: {
+        best: 0.74,
+        best_other_source: 0.68,
+        vetoed_count: 0,
+        vetoed_best_rr: 0.0,
+        predicate_cov: 0.0,
+        queried_actors: ['小明'],
+      },
+    },
+  };
+  const corrTierCGraded = evidence.gradeRecallItems([corroboratedTierC], paraQuery, paraQuery, { intent: 3 });
+  assert.equal(corrTierCGraded.items.length, 1);
+  assert.equal(corrTierCGraded.items[0].tier, 'C');
+
+  // Adversarial conflict (vetoed_count=1, vetoed_best_rr=0.75, rr=0.45, predicate_cov=0.0) IS REJECTED.
+  const advConflict = {
+    ...benignPara,
+    id: 'chunk:para-adv',
+    text: '小明周末去爬山拍风景照。',
+    parts: {
+      c1: true,
+      rr: 0.45,
+      cos: 0.50,
+      fts: 0.35,
+      rr_evidence: {
+        best: 0.45,
+        best_other_source: 0.40,
+        vetoed_count: 1,
+        vetoed_best_rr: 0.75,
+        predicate_cov: 0.0,
+        queried_actors: ['小明'],
+      },
+    },
+  };
+  const advGraded = evidence.gradeRecallItems([advConflict], paraQuery, paraQuery, { intent: 3 });
+  assert.equal(advGraded.items.length, 0);
+
+  // (c) P0-5: privacy.js preserves same-session same-privacy/zone cross-turn prev/next siblings while dropping boundary violations.
+  const privacy = createPrivacy({
+    ctx: {},
+    runtimeConfig: { privateKeywords: ['secret-diary-token'] },
+    isV2: () => true,
+  });
+  const baseRecallItem = {
+    id: 'chunk:d1-2',
+    mem_id: 602,
+    status: 'live',
+    privacy: 'normal',
+    zone: 'daily',
+    source: 'locomo/conv_00/s01/D1:2',
+    subject: 'Caroline',
+    heading: 'Session 1',
+    text: 'Caroline: I painted a sunset over the lake yesterday.',
+    sibling_context: [
+      {
+        chunk_id: 'chunk:d1-1',
+        mem_id: 601,
+        role: 'prev',
+        speaker: 'Melanie',
+        source: 'locomo/conv_00/s01/D1:1',
+        privacy: 'normal',
+        zone: 'daily',
+        text: 'Melanie: What have you been working on in art class?',
+      },
+      {
+        chunk_id: 'chunk:d1-priv',
+        mem_id: 600,
+        role: 'prev',
+        speaker: 'Melanie',
+        source: 'locomo/conv_00/s01/D1:0',
+        privacy: 'private',
+        zone: 'daily',
+        text: 'Private note from another privacy level.',
+      },
+      {
+        chunk_id: 'chunk:d1-work',
+        mem_id: 603,
+        role: 'prev',
+        speaker: 'Melanie',
+        source: 'locomo/conv_00/s01/D1:3',
+        privacy: 'normal',
+        zone: 'work',
+        text: 'Work zone turn that must not cross into daily.',
+      },
+      {
+        chunk_id: 'chunk:d2-1',
+        mem_id: 604,
+        role: 'prev',
+        speaker: 'Melanie',
+        source: 'locomo/conv_00/s02/D2:1',
+        privacy: 'normal',
+        zone: 'daily',
+        text: 'Turn from a completely different session s02.',
+      },
+      {
+        chunk_id: 'chunk:d1-cred',
+        mem_id: 605,
+        role: 'prev',
+        speaker: 'Melanie',
+        source: 'locomo/conv_00/s01/D1:4',
+        privacy: 'normal',
+        zone: 'daily',
+        text: 'Leak token sk-live1234567890abcdef in prev turn.',
+      },
+      {
+        chunk_id: 'chunk:intra-other-mem',
+        mem_id: 601,
+        source: 'locomo/conv_00/s01/D1:2',
+        privacy: 'normal',
+        zone: 'daily',
+        text: 'Intra-chunk sibling with mismatched mem_id must remain blocked.',
+      },
+      {
+        chunk_id: 'chunk:intra-same-mem',
+        mem_id: 602,
+        source: 'locomo/conv_00/s01/D1:2',
+        privacy: 'normal',
+        zone: 'daily',
+        text: 'Intra-chunk continuation with matching mem_id and source.',
+      },
+    ],
+  };
+  const filtered = privacy.filterAllowedRecallItems([baseRecallItem], false, { suppressWork: false });
+  assert.equal(filtered.length, 1);
+  assert.deepEqual(
+    filtered[0].sibling_context.map((s) => s.chunk_id),
+    ['chunk:d1-1', 'chunk:intra-same-mem'],
+  );
+
+  // (d) P2-5: extractPrevTurn strips [D1:1] (8 May, 2023) Caroline: cleanly without duplicating speaker prefix.
+  const tsMay8 = Date.parse('2023-05-08T12:00:00Z') / 1000;
+  const locomoPlan = { query: 'Caroline sunset painting', currentQuery: 'Caroline sunset painting', intentScore: 3 };
+  const locomoPrevExplicit = fmt.formatBoundedInjection([{
+    id: 'loc:1',
+    mem_id: 701,
+    kind: 'fact',
+    subject: 'Art',
+    tier: 'A',
+    text: 'Melanie asked about Caroline sunset painting.',
+    observed_at: tsMay8,
+    speaker: 'Melanie',
+    provenance: 'd',
+    sibling_context: [{
+      role: 'prev',
+      speaker: 'Caroline',
+      text: '[D1:1] (8 May, 2023) Caroline: Hello!',
+    }],
+    parts: { rr: 0.90, cos: 0.82, c1: true },
+  }], { maxTokens: 500, plan: locomoPlan, currentQuestion: 'What did Caroline paint?', zone: 'UTC' });
+  assert.match(locomoPrevExplicit.text, /\n  ‹Caroline: Hello!/u);
+  assert.doesNotMatch(locomoPrevExplicit.text, /‹Caroline:.*Caroline:/u);
+  assert.doesNotMatch(locomoPrevExplicit.text, /\[D1:1\]/u);
+
+  // Also works when raw.speaker is absent and inferred after stripping [D1:1] (8 May, 2023).
+  const locomoPrevInferred = fmt.formatBoundedInjection([{
+    id: 'loc:2',
+    mem_id: 702,
+    kind: 'fact',
+    subject: 'Art',
+    tier: 'A',
+    text: 'Melanie asked about Caroline sunset painting.',
+    observed_at: tsMay8,
+    speaker: 'Melanie',
+    provenance: 'd',
+    sibling_context: [{
+      role: 'prev',
+      text: '[D1:1] (8 May, 2023) Caroline: Hello!',
+    }],
+    parts: { rr: 0.90, cos: 0.82, c1: true },
+  }], { maxTokens: 500, plan: locomoPlan, currentQuestion: 'What did Caroline paint?', zone: 'UTC' });
+  assert.match(locomoPrevInferred.text, /\n  ‹Caroline: Hello!/u);
+  assert.doesNotMatch(locomoPrevInferred.text, /‹Caroline:.*Caroline:/u);
+});

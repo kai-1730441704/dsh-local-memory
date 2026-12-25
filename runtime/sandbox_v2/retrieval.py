@@ -102,6 +102,62 @@ _PREWARM_REVISION = 0
 _PREWARM_TIMER = None
 _PREWARM_RANK_WIDTH = None
 _PREWARM_RANK_MODE = None
+_PREWARM_EMBED_MODE = None
+_QUERY_INSTRUCTS = {
+    "auto": "Given a conversational query, retrieve relevant personal memories, facts, preferences, or rules that directly answer it",
+    "active": "Given a memory search query, retrieve all relevant personal episodes, facts, photo descriptions, or clues that help answer it",
+    "open_domain": "Given a question about a person's traits, tastes, or likely choices, retrieve personal memories revealing their values, habits, interests, or background",
+    "multi_hop": "Given a multi-part question, retrieve all relevant memories, events, or items that together provide complete evidence",
+    "temporal": "Given a time-related question, retrieve memories with event dates, schedules, durations, or relative time clues",
+}
+_CONTRASTIVE_INTERROGATIVE_RE = re.compile(
+    r"(?:[?？]$|^\s*(?:would|does|did|do|is|was|are|were|can|could|should|will|which|what|who|compare|between)\b|"
+    r"\b(?:vs\.?|versus)\b|还是|对比|比较)",
+    re.I,
+)
+_CONTRASTIVE_SPLIT_RE = re.compile(r"\s+(?:or|vs\.?|versus)\s+", re.I)
+
+
+def route_embed_mode(query, purpose):
+    if purpose != "active":
+        return "auto"
+    q = query or ""
+    if c1._TEMPORAL_ROUTE_RE.search(q):
+        return "temporal"
+    if c1._INFER_ROUTE_RE.search(q):
+        return "open_domain"
+    if c1.MULTI_CUE_RE.search(q) or c1._PARTIAL_ROUTE_RE.search(q):
+        return "multi_hop"
+    return "active"
+
+
+def _contrastive_probes(query):
+    """Detect interrogative or/vs/versus with >=2 tokens/side; return <=2 contrastive probes."""
+    q = (query or "").strip()
+    if len(q) < 12 or len(q) > 300 or not _CONTRASTIVE_INTERROGATIVE_RE.search(q):
+        return ()
+    body = re.sub(r"[?？!.。\s]+$", "", q).strip()
+    parts = _CONTRASTIVE_SPLIT_RE.split(body)
+    if len(parts) != 2:
+        return ()
+    left, right = parts[0].strip(), parts[1].strip()
+    # Skip if separator was inside quotes.
+    if left.count('"') % 2 or right.count('"') % 2:
+        return ()
+    left_words = re.findall(r"[A-Za-z0-9_'-]+|[\u3400-\u9fff]", left)
+    right_words = re.findall(r"[A-Za-z0-9_'-]+|[\u3400-\u9fff]", right)
+    if len(left_words) < 2 or len(right_words) < 2:
+        return ()
+    lw_raw = left.split()
+    rw_raw = right.split()
+    p1 = left
+    if len(lw_raw) > len(rw_raw) and len(rw_raw) >= 2:
+        stem = lw_raw[:-len(rw_raw)]
+        p2 = (" ".join(stem) + " " + right).strip()
+    else:
+        p2 = right
+    probes = tuple(dict.fromkeys(p for p in (p1, p2) if p and p != body))
+    return probes[:2]
 
 
 def _parse_timestamp(value):
@@ -260,12 +316,13 @@ def prewarm_revision():
 
 
 def clear_prewarm_cache():
-    global _PREWARM_REVISION, _PREWARM_TIMER, _PREWARM_RANK_WIDTH, _PREWARM_RANK_MODE
+    global _PREWARM_REVISION, _PREWARM_TIMER, _PREWARM_RANK_WIDTH, _PREWARM_RANK_MODE, _PREWARM_EMBED_MODE
     with _PREWARM_LOCK:
         _PREWARM_REVISION += 1  # Also invalidate speculative inference still in flight.
         _PREWARM_CACHE.clear()
         _PREWARM_RANK_WIDTH = None
         _PREWARM_RANK_MODE = None
+        _PREWARM_EMBED_MODE = None
         if _PREWARM_TIMER is not None:
             _PREWARM_TIMER.cancel()
             _PREWARM_TIMER = None
@@ -302,13 +359,16 @@ def has_prewarm_entries():
         return bool(_PREWARM_CACHE)
 
 
-def get_prewarm_entry(key, *, max_length=None, instruct_mode=_UNSET):
+def get_prewarm_entry(key, *, max_length=None, instruct_mode=_UNSET, embed_mode=_UNSET):
     key = _cache_identity(key)
     with _PREWARM_LOCK:
         _expire_prewarm(time.monotonic())
         entry = _PREWARM_CACHE.get(key)
         if entry is not None:
             vector = entry["query_embedding"]
+            embed_ok = embed_mode is _UNSET or (
+                embed_mode == _PREWARM_EMBED_MODE and embed_mode == entry.get("embed_mode")
+            )
             width_ok = max_length is None or (
                 max_length == _PREWARM_RANK_WIDTH and max_length == entry.get("max_length")
             )
@@ -318,7 +378,7 @@ def get_prewarm_entry(key, *, max_length=None, instruct_mode=_UNSET):
             compatible = width_ok and mode_ok
             return dict(
                 expires_at=entry["expires_at"],
-                query_embedding=vector.copy() if vector is not None else None,
+                query_embedding=vector.copy() if (vector is not None and embed_ok) else None,
                 rerank_scores=entry["rerank_scores"].copy() if compatible else {},
                 rerank_margins=entry["rerank_margins"].copy() if compatible else {},
                 rerank_temp=entry["rerank_temp"] if compatible else None,
@@ -326,8 +386,8 @@ def get_prewarm_entry(key, *, max_length=None, instruct_mode=_UNSET):
 
 
 def put_prewarm_entry(key, query_embedding, rerank_scores, *, revision=None, max_length=384,
-                      instruct_mode=None, rerank_margins=None, rerank_temp=None):
-    global _PREWARM_RANK_WIDTH, _PREWARM_RANK_MODE
+                      instruct_mode=None, embed_mode="auto", rerank_margins=None, rerank_temp=None):
+    global _PREWARM_RANK_WIDTH, _PREWARM_RANK_MODE, _PREWARM_EMBED_MODE
     key = _cache_identity(key)
     if any(not re.fullmatch("[0-9a-f]{64}", digest) for digest in rerank_scores):
         raise ValueError("prewarm requires text digests")
@@ -353,9 +413,14 @@ def put_prewarm_entry(key, query_embedding, rerank_scores, *, revision=None, max
                 entry["rerank_temp"] = None
             _PREWARM_RANK_WIDTH = max_length
             _PREWARM_RANK_MODE = instruct_mode
+        if vector is not None and embed_mode != _PREWARM_EMBED_MODE:
+            for entry in _PREWARM_CACHE.values():
+                entry["query_embedding"] = None
+            _PREWARM_EMBED_MODE = embed_mode
         _PREWARM_CACHE[key] = dict(
             expires_at=now + 10.0,
             query_embedding=vector,
+            embed_mode=embed_mode,
             rerank_scores=scores,
             rerank_margins=margins,
             rerank_temp=temp,
@@ -490,16 +555,20 @@ class LlamaServerEmbeddings:
     def __init__(self, supervisor, timeout=.25):
         self.supervisor, self.timeout = supervisor, timeout
 
-    def embed(self, texts, *, kind="document", deadline=None, timeout=None, **kwargs):
+    def embed(self, texts, *, kind="document", task_mode=None, deadline=None, timeout=None, **kwargs):
         if not texts:
             return []
         if security.contains_credential(*texts):
             raise core_text.BackendUnavailable("credential_query")
+        payload = texts
+        if kind == "query":
+            task = _QUERY_INSTRUCTS.get(task_mode or "auto", _QUERY_INSTRUCTS["auto"])
+            payload = [f"Instruct: {task}\nQuery:{t}" for t in texts]
         try:
             remaining = timeout if timeout is not None else self.timeout
             if deadline is not None:
                 remaining = min(remaining, deadline-time.monotonic())
-            values = self.supervisor.endpoint("embed").embeddings(texts, remaining)
+            values = self.supervisor.endpoint("embed").embeddings(payload, remaining)
             if len(values) != len(texts) or any(len(x)!=1024 or not all(map(math.isfinite,x))
                                                 or not any(x) for x in values):
                 raise ValueError("invalid embedding")
@@ -602,20 +671,28 @@ def vector_backend(embedder, retrieval_profile):
     return name
 
 
-def _embed_query(embedder, query, deadline, remaining_budget, purpose, metadata):
+def _embed_queries(embedder, queries, deadline, remaining_budget, purpose, metadata, *, task_mode=None):
     # Leave room for lexical search, passage preparation and the reranker.
     embed_budget = min(0.12, max(0.0, remaining_budget - 0.24)) if purpose == "auto" else 0.25
-    if not embed_budget:
+    if not embed_budget or not queries:
         return None
     start = time.monotonic()
     try:
         try:
-            return embedder.embed([query], kind="query", deadline=deadline, timeout=embed_budget)[0]
+            return embedder.embed(queries, kind="query", task_mode=task_mode, deadline=deadline, timeout=embed_budget)
         except TypeError as exc:
-            # Older injected clients only understand the absolute deadline.
-            if "unexpected keyword argument 'timeout'" not in str(exc):
+            msg = str(exc)
+            if "unexpected keyword argument" not in msg:
                 raise
-            return embedder.embed([query], kind="query", deadline=min(deadline, start + embed_budget))[0]
+            kw = {"kind": "query", "deadline": min(deadline, start + embed_budget)}
+            if "timeout" not in msg:
+                kw["timeout"] = embed_budget
+            if "task_mode" not in msg:
+                kw["task_mode"] = task_mode
+            try:
+                return embedder.embed(queries, **kw)
+            except TypeError:
+                return embedder.embed(queries, kind="query", deadline=min(deadline, start + embed_budget))
     except TimeoutError:
         metadata["embed_fallback"] = "embed_timeout"
     except (OSError, core_text.BackendUnavailable) as exc:
@@ -625,8 +702,14 @@ def _embed_query(embedder, query, deadline, remaining_budget, purpose, metadata)
     return None
 
 
+def _embed_query(embedder, query, deadline, remaining_budget, purpose, metadata, *, task_mode=None):
+    vecs = _embed_queries(embedder, [query], deadline, remaining_budget, purpose, metadata, task_mode=task_mode)
+    return vecs[0] if vecs else None
+
+
 def vector_scores(conn, query, embedder, deadline, now_budget, retrieval_profile="v2_safe", *,
-                  purpose="auto", cache_key=None, prewarm=None, metadata=None, query_vec_out=None):
+                  purpose="auto", embed_mode=None, probes=(), cache_key=None, prewarm=None, metadata=None,
+                  query_vec_out=None):
     if metadata is None:
         metadata = {}
     metadata.update(embed_ms=0.0, embed_fallback=None)
@@ -634,24 +717,45 @@ def vector_scores(conn, query, embedder, deadline, now_budget, retrieval_profile
         return {}
     if embedder is None:
         return {}
+    eff_mode = embed_mode or route_embed_mode(query, purpose)
     try:
-        entry = get_prewarm_entry(cache_key) if cache_key else None
+        entry = get_prewarm_entry(cache_key, embed_mode=eff_mode) if cache_key else None
+        raw_vecs = None
         if prewarm is not None:
-            embedding = prewarm["query_embedding"]
-        elif entry and entry["query_embedding"]:
-            embedding = entry["query_embedding"]
+            prewarm.setdefault("embed_mode", eff_mode)
+            if prewarm["query_embedding"] is not None:
+                raw_vecs = [prewarm["query_embedding"]]
+        elif entry and entry["query_embedding"] and not probes:
+            raw_vecs = [entry["query_embedding"]]
             metadata["prewarm_embed_hit"] = True
         elif now_budget >= 0.12:
-            embedding = _embed_query(embedder, query, deadline, now_budget, purpose, metadata)
+            batch = [query, *probes] if probes else [query]
+            raw_vecs = _embed_queries(embedder, batch, deadline, now_budget, purpose, metadata, task_mode=eff_mode)
+            if probes and not raw_vecs:
+                rem = deadline - time.monotonic()
+                if rem >= (0.36 if purpose == "auto" else 0.12):
+                    first_ms = metadata.get("embed_ms", 0.0)
+                    metadata["embed_fallback"] = None
+                    raw_vecs = _embed_queries(embedder, [query], deadline, rem, purpose, metadata, task_mode=eff_mode)
+                    metadata["embed_ms"] = round(first_ms + metadata.get("embed_ms", 0.0), 2)
         else:
             return {}
-        if embedding is None:
+        if not raw_vecs:
             return {}
-        vector = np.asarray(embedding, dtype=np.float32)
-        norm = np.linalg.norm(vector)
-        if not norm or not np.isfinite(norm) or vector.ndim != 1:
+        unit_vecs = []
+        for idx, raw in enumerate(raw_vecs):
+            vec = np.asarray(raw, dtype=np.float32)
+            norm = np.linalg.norm(vec)
+            if vec.ndim != 1 or not norm or not np.isfinite(norm) or not np.isfinite(vec).all():
+                if idx == 0:
+                    return {}
+                continue
+            if idx > 0 and vec.shape != unit_vecs[0].shape:
+                continue
+            unit_vecs.append(vec / norm)
+        if not unit_vecs:
             return {}
-        unit_q = vector / norm
+        unit_q = unit_vecs[0]
         if query_vec_out is not None:
             query_vec_out.append(unit_q)
         backend = vector_backend(embedder, retrieval_profile)
@@ -660,8 +764,19 @@ def vector_scores(conn, query, embedder, deadline, now_budget, retrieval_profile
             ids, matrix = core_db._load_vector_block(conn, backend, refresh=True)
         else:
             ids, matrix = vector_block(conn, backend)
-        if not ids.size or matrix.shape[1:] != vector.shape:
+        if not ids.size or matrix.shape[1:] != unit_q.shape:
             return {}
+        if len(unit_vecs) > 1:
+            mat_q = np.stack(unit_vecs, axis=1)
+            all_sims = matrix @ mat_q
+            sorted_s = np.sort(all_sims, axis=1)
+            fused = 0.75 * sorted_s[:, -1] + 0.25 * 0.5 * (sorted_s[:, -1] + sorted_s[:, -2])
+            pick = set(int(i) for i in np.argsort(-fused)[:80])
+            for col in range(1, all_sims.shape[1]):
+                pick.update(int(i) for i in np.argsort(-all_sims[:, col])[:16])
+            ranked_idx = sorted(pick, key=lambda i: (-float(fused[i]), int(ids[i])))
+            metadata["contrastive_probes"] = len(unit_vecs) - 1
+            return {int(ids[i]): float(fused[i]) for i in ranked_idx if fused[i] > 0}
         sims = np.einsum("ij,j->i", matrix, unit_q) if ids.size < 4096 else matrix @ unit_q
         indexes = np.argsort(-sims)[:80]
         return {int(ids[index]): float(sims[index]) for index in indexes if sims[index] > 0}
@@ -730,6 +845,52 @@ def same_exposure(a, b, ctx, *, continuity=False):
             and not excluded(fields["source"])
             and not (ctx.get("suppress_work") and fields["zone"] == "work")
             and (fields["privacy"] != "private" or ctx.get("allow_private") is True))
+
+
+def turn_exposure_fields(row):
+    r = dict(row)
+    source = r.get("source")
+    return dict(
+        privacy=effective_privacy(r),
+        zone=effective_zone(r),
+        source_group=c1._source_group({"source": source}),
+    )
+
+
+def same_turn_exposure(a, b, ctx):
+    fa = turn_exposure_fields(a)
+    fb = turn_exposure_fields(b)
+    sa = dict(a).get("source")
+    sb = dict(b).get("source")
+    return (
+        all(fa.values())
+        and fa == fb
+        and not excluded(sa)
+        and not excluded(sb)
+        and not (ctx.get("suppress_work") and fa["zone"] == "work")
+        and (fa["privacy"] != "private" or ctx.get("allow_private") is True)
+    )
+
+
+def adjacent_turns(conn, item, ctx):
+    cid = item["chunk_id"] if "chunk_id" in item else item["id"]
+    queries = (
+        ("prev", "SELECT src_id FROM edges WHERE dst_id=? AND type='turn_next' AND src_id<>? ORDER BY weight DESC, src_id DESC LIMIT 2"),
+        ("next", "SELECT dst_id FROM edges WHERE src_id=? AND type='turn_next' AND dst_id<>? ORDER BY weight DESC, dst_id ASC LIMIT 2"),
+    )
+    for role, edge_sql in queries:
+        for (nid,) in conn.execute(edge_sql, (cid, cid)).fetchall():
+            row = conn.execute(CHUNK_SELECT.format(ph="?"), (nid,)).fetchone()
+            if (
+                row is not None
+                and same_turn_exposure(item, row, ctx)
+                and not forgotten(conn, mem_id=row["mem_id"], source=row["source"], chunk_id=row["id"],
+                                  body=core_text.norm_ws(row["text"]))
+                and not security.contains_credential(row["text"], row["heading"], row["heading_full"],
+                                                     row["mem_subject"], row["source"])
+            ):
+                yield role, row
+                break
 
 
 def adjacent(conn, item, ctx, *, continuity=False):
@@ -945,6 +1106,7 @@ def _shape_recall(conn, picked, metadata, *, query="", ctx, live, patterns, purp
         raw_text = item.pop("_raw_text", item["text"])
         actor = item.pop("_actor", None)
         mem_source_kind = item.pop("_memory_source_kind", None)
+        item.pop("_digit_conflict", None)
         am = item.pop("actor_match", None)
         if am is None:
             am = c1.classify_actor(q_actors, actor, raw_text)
@@ -980,7 +1142,46 @@ def _shape_recall(conn, picked, metadata, *, query="", ctx, live, patterns, purp
             item["parts"].update(title=item["title"], level=level,
                                  literal=item.get("literal_track", False), c1=True)
     if live:
-        return picked, metadata
+        if purpose != "active":
+            return picked, metadata
+        seen_ids = {item["chunk_id"] for item in picked}
+        main_tokens = sum(item["tokens"] for item in picked)
+        sibling_tokens = 0
+        for item in picked:
+            if deadline is not None and time.monotonic() + 0.008 > deadline:
+                break
+            previews = []
+            for role, row in adjacent_turns(conn, item, ctx):
+                if len(previews) >= 2:
+                    break
+                nid = row["id"]
+                if nid in seen_ids:
+                    continue
+                norm = core_text.norm_ws(row["text"])
+                if not norm:
+                    continue
+                snippet = norm[-160:] if role == "prev" else norm[:160]
+                cost = core_text.est_tokens(len(snippet))
+                if budget > 0 and main_tokens + sibling_tokens + cost > budget:
+                    continue
+                previews.append({
+                    "chunk_id": nid,
+                    "mem_id": row["mem_id"],
+                    "role": role,
+                    "speaker": _format_speaker(_extract_actor(row), row["write_actor"],
+                                               privacy=effective_privacy(row), allow_private=allow_private),
+                    "heading": row["heading"] or "",
+                    "text": snippet,
+                    "tokens": cost,
+                    "source": row["source"],
+                    "privacy": effective_privacy(row),
+                    "zone": effective_zone(row),
+                })
+                seen_ids.add(nid)
+                sibling_tokens += cost
+            if previews:
+                item["sibling_context"] = previews
+        return picked, {**metadata, "sibling_tokens": sibling_tokens}
 
     def sibling_fields(item, sid):
         row = conn.execute(CHUNK_SELECT.format(ph="?"), (sid,)).fetchone()
@@ -1007,12 +1208,159 @@ def _shape_recall(conn, picked, metadata, *, query="", ctx, live, patterns, purp
     return picked, {**metadata, "sibling_tokens": sibling_tokens}
 
 
+def _algebraic_expand(conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map, *,
+                      live, ctx, gate, now, deadline, precise, terms, source_filter, section_filter, allow_private):
+    """Single-GEMM Rocchio PRF + damped orthogonal residual + factored 1-hop diffusion on resident RAW matrix."""
+    seeds = []
+    for item in candidates:
+        cid = item["chunk_id"]
+        vec = raw_vec_map.get(cid)
+        rc = item.get("raw_cos")
+        if vec is not None and rc is not None and math.isfinite(rc) and not c1.shell(item["text"]):
+            seeds.append((float(rc), cid, vec))
+    if not seeds:
+        return
+    seeds.sort(key=lambda t: (-t[0], t[1]))
+    s0, _, v0 = seeds[0]
+    s1 = seeds[1][0] if len(seeds) > 1 else 0.0
+    cols = []
+    prf_col = perp_col = None
+    hub_start = hub_end = 0
+
+    # 1. Rocchio PRF: 0.72*q + 0.28*S+ - 0.12*S-, tethered to q_prf·q >= 0.82
+    pos_seeds = [(sc, v) for sc, _, v in seeds[:5] if sc >= 0.22]
+    if pos_seeds:
+        w_pos = np.asarray([max(0.05, sc) for sc, _ in pos_seeds], dtype=np.float32)
+        s_plus = np.sum([w * v for w, (_, v) in zip(w_pos, pos_seeds)], axis=0)
+        n_plus = float(np.linalg.norm(s_plus))
+        if n_plus > 1e-6:
+            s_plus /= n_plus
+            v_prf = 0.72 * qv + 0.28 * s_plus
+            if len(seeds) >= 8:
+                neg_vecs = [v for sc, _, v in seeds[-5:] if sc < 0.22]
+                if neg_vecs:
+                    s_minus = np.mean(neg_vecs, axis=0)
+                    n_minus = float(np.linalg.norm(s_minus))
+                    if n_minus > 1e-6:
+                        v_prf = v_prf - 0.12 * (s_minus / n_minus)
+            n_prf = float(np.linalg.norm(v_prf))
+            if n_prf > 1e-6:
+                q_prf = v_prf / n_prf
+                dot_q = float(q_prf @ qv)
+                if dot_q < 0.82:
+                    perp = q_prf - dot_q * qv
+                    np_norm = float(np.linalg.norm(perp))
+                    if np_norm > 1e-6:
+                        tether = 0.825
+                        q_prf = tether * qv + math.sqrt(1.0 - tether * tether) * (perp / np_norm)
+                        q_prf = q_prf / float(np.linalg.norm(q_prf))
+                    else:
+                        q_prf = qv.copy()
+                prf_col = len(cols)
+                cols.append(q_prf.astype(np.float32, copy=False))
+
+    # 2. Damped orthogonal residual: λ=0.75, 0.40<=c<=0.88, s_0>=0.30, s_1<=0.78
+    if s0 >= 0.30 and s1 <= 0.78 and 0.40 <= s0 <= 0.88:
+        v_perp = qv - 0.75 * s0 * v0
+        n_perp = float(np.linalg.norm(v_perp))
+        if n_perp > 1e-6:
+            perp_col = len(cols)
+            cols.append((v_perp / n_perp).astype(np.float32, copy=False))
+
+    # 3. Factored 1-hop diffusion: sum p_i * max(0, s_i - 0.50)^2, s_0 >= 0.28
+    hub_weights = None
+    if s0 >= 0.28:
+        hubs = [(sc, v) for sc, _, v in seeds[:6] if sc >= 0.28]
+        if hubs:
+            hub_start = len(cols)
+            raw_w = np.asarray([max(0.05, sc - 0.20) for sc, _ in hubs], dtype=np.float32)
+            hub_weights = raw_w / float(np.sum(raw_w))
+            for _, hv in hubs:
+                cols.append(hv.astype(np.float32, copy=False))
+            hub_end = len(cols)
+
+    if not cols:
+        return
+    # Single GEMM over resident RAW matrix.
+    proj = np.stack(cols, axis=1)
+    scores_mat = raw_mat @ proj
+
+    def _top_ranks(vec_scores, min_val, k=24):
+        n = vec_scores.size
+        if n == 0 or k <= 0:
+            return {}
+        cand = np.argpartition(-vec_scores, k - 1)[:k] if n > k else np.arange(n)
+        idx = sorted(
+            (int(i) for i in cand if float(vec_scores[i]) > min_val),
+            key=lambda i: (-float(vec_scores[i]), int(raw_ids[i])),
+        )
+        return {int(raw_ids[i]): r for r, i in enumerate(idx, 1)}
+
+    prf_ranks = _top_ranks(scores_mat[:, prf_col], 0.25) if prf_col is not None else {}
+    perp_ranks = _top_ranks(scores_mat[:, perp_col], 0.25) if perp_col is not None else {}
+    diff_ranks = {}
+    if hub_weights is not None and hub_end > hub_start:
+        hub_sims = scores_mat[:, hub_start:hub_end]
+        diff_scores = (np.maximum(0.0, hub_sims - 0.50) ** 2) @ hub_weights
+        diff_ranks = _top_ranks(diff_scores, 0.0)
+
+    seen_ids = {c["chunk_id"] for c in candidates}
+    for c in candidates:
+        cid = c["chunk_id"]
+        if cid in prf_ranks:
+            c["vec_prf_rank"] = prf_ranks[cid]
+        if cid in perp_ranks:
+            c["vec_perp_rank"] = perp_ranks[cid]
+        if cid in diff_ranks:
+            c["vec_diff_rank"] = diff_ranks[cid]
+
+    pool_unseen = {}
+    for rank_map in (prf_ranks, perp_ranks, diff_ranks):
+        for cid, r in rank_map.items():
+            if cid not in seen_ids:
+                pool_unseen[cid] = min(pool_unseen.get(cid, 999), r)
+    if not pool_unseen:
+        return
+    unseen_ids = [cid for cid, _ in sorted(pool_unseen.items(), key=lambda kv: (kv[1], kv[0]))]
+    if source_filter or section_filter:
+        allowed = set(core_db._filtered_recall_ids(conn, source_filter, section_filter,
+                                                   allow_private=allow_private, exclude_skills=True))
+        unseen_ids = [cid for cid in unseen_ids if cid in allowed]
+    unseen_ids = unseen_ids[:36]
+    if not unseen_ids:
+        return
+    exp_hits = _SearchRoutes(unseen_ids, {}, {}, {}, {}, {}, {}, {}, 1.0)
+    extra = _gather_candidates(
+        conn, query, exp_hits, live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms
+    )
+    for item in extra:
+        cid = item["chunk_id"]
+        pos = int(np.searchsorted(raw_ids, cid))
+        if pos < raw_ids.size and int(raw_ids[pos]) == cid:
+            vec = raw_mat[pos]
+            raw_vec_map[cid] = vec
+            if vec.shape == qv.shape:
+                val = float(vec @ qv)
+                if math.isfinite(val):
+                    item["raw_cos"] = val
+                    item["cos"] = max(0.0, val)
+                    if "vector" not in item["routes"]:
+                        item["routes"].append("vector")
+        if cid in prf_ranks:
+            item["vec_prf_rank"] = prf_ranks[cid]
+        if cid in perp_ranks:
+            item["vec_perp_rank"] = perp_ranks[cid]
+        if cid in diff_ranks:
+            item["vec_diff_rank"] = diff_ranks[cid]
+        candidates.append(item)
+
+
 def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow_private,
            embedder=None, reranker=None, model=None, source_filter="", section_filter="",
            focused_query="", query_terms=(), contextual_terms=(), current_terms=(), context_anchors=(),
            suppress_work=False, current_user_text="", level=None,
            retrieval_profile="v2_safe", count_gray=False,
-           use_prewarm=True, prewarm=None, **_ignored):
+           use_prewarm=True, prewarm=None, no_trace=False, shielded=False, **_ignored):
     if retrieval_profile not in c1.PROFILES:
         raise ValueError("invalid retrieval_profile")
     live = retrieval_profile != "v2_safe"
@@ -1034,8 +1382,23 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
     rank_key = cache_key if not focused_query or focused_query == query else None
     embed_meta = {}
     qv_box = []
+    embed_mode = route_embed_mode(query, purpose)
+    probes = ()
+    if (
+        live
+        and purpose == "active"
+        and embedder is not None
+        and not no_trace
+        and not shielded
+        and ctx.get("zone") != "private"
+        and not ctx.get("private_mode")
+        and not ctx.get("no_trace")
+        and not security.contains_credential(query)
+    ):
+        probes = _contrastive_probes(query)
     vectors = vector_scores(conn, query, embedder, deadline, deadline - time.monotonic(), retrieval_profile,
-                            purpose=purpose, cache_key=cache_key, prewarm=prewarm, metadata=embed_meta,
+                            purpose=purpose, embed_mode=embed_mode, probes=probes,
+                            cache_key=cache_key, prewarm=prewarm, metadata=embed_meta,
                             query_vec_out=qv_box)
     hits = _gather_routes(conn, query, vectors, live=live, contextual_terms=contextual_terms, deadline=deadline,
                           now=now, current_user_text=current_user_text,
@@ -1049,6 +1412,7 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
 
     raw_vec_map = {}
     qv = qv_box[0] if qv_box else None
+    raw_ids = raw_mat = None
     if candidates and (vectors or qv is not None):
         try:
             raw_ids, raw_mat = shadow.ram_block(conn, shadow.RAW)
@@ -1067,6 +1431,25 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
                         if math.isfinite(val):
                             item["raw_cos"] = val
 
+    if (
+        live
+        and purpose == "active"
+        and level in ("L0", "L1")
+        and qv is not None
+        and candidates
+        and raw_ids is not None
+        and raw_ids.size >= 2
+        and raw_mat is not None
+        and raw_mat.ndim == 2
+        and raw_mat.shape[1] == qv.shape[0]
+        and deadline - time.monotonic() > 0.08
+    ):
+        _algebraic_expand(
+            conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map,
+            live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms,
+            source_filter=source_filter, section_filter=section_filter, allow_private=allow_private,
+        )
+
     cue = (focused_query or query)[:220]
     if live:
         patterns = core_text.window_patterns(anchors=(*context_anchors, *c1.literals(query)), current_terms=current_terms,
@@ -1076,7 +1459,7 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
             reranker=reranker, model=model, deadline=deadline, gate=gate, successors=hits.links,
             preferred=None, terms=terms, top_k=top_k,
             budget=budget, stitch=lambda item: _stitch_fragments(conn, item, ctx), count_gray=count_gray,
-            cache_key=rank_key, prewarm=prewarm, raw_vec_map=raw_vec_map)
+            cache_key=rank_key, prewarm=prewarm, raw_vec_map=raw_vec_map, now=now)
     else:
         pool, metadata = _rerank_safe(candidates, cue, level=level, purpose=purpose, reranker=reranker,
                                       model=model, deadline=deadline, cache_key=rank_key, prewarm=prewarm)

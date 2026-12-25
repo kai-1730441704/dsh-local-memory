@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Official public LoCoMo (Long-Term Conversational Memory) retrieval benchmark for DSH Local Memory.
+"""Official public LoCoMo (Long-Term Conversational Memory) retrieval & QA benchmark for DSH Local Memory.
 
 Evaluates DSH Local Memory on the Snap Research LoCoMo-10 dataset (10 long multi-session
 conversations, ~5,882 turns, 1,986 QA items across 5 categories) without bundling the dataset
@@ -11,29 +11,50 @@ Usage:
 
   # Run full Dual-0.6B GPU ablation (L3 FTS5 vs L2 Hybrid Embed-0.6B vs L0 Dual-0.6B + C1):
   python -B benchmarks/run_locomo.py --model-root /abs/path/to/models --output benchmarks/locomo_results.json
+
+  # Estimate end-to-end QA Reader + Judge cost on dev2 with zero network calls:
+  python -B benchmarks/run_locomo.py --split dev2 --pipeline enriched --qa-eval --dry-run-cost
+
+  # Run end-to-end QA evaluation (Reader + Token-F1/EM + pinned binary Judge):
+  python -B benchmarks/run_locomo.py --model-root /abs/path/to/models --split test8 --pipeline enriched \
+      --qa-eval --reader-model gpt-4o-mini --judge-model gpt-4o-mini --judge-runs 3 \
+      --max-cost-usd 5.0 --qa-cache %TEMP%/dsh-locomo-cache/qa_cache.jsonl \
+      --save-preds %TEMP%/dsh-locomo-cache/preds_test8.jsonl
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import platform
 import re
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+BENCH_DIR = Path(__file__).resolve().parent
 RUNTIME_ROOT = REPO_ROOT / "runtime"
 LOCOMO_URL = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
 DEFAULT_DATASET = Path(tempfile.gettempdir()) / "dsh-locomo-cache" / "locomo10.json"
+DEFAULT_QA_CACHE = Path(tempfile.gettempdir()) / "dsh-locomo-cache" / "qa_cache.jsonl"
 DEFAULT_OUTPUT = REPO_ROOT / "benchmarks" / "locomo_results.json"
+
+SCHEMA_VERSION = 2
+ACTIVE_TOP_K = 8
+ACTIVE_BUDGET = 2400
+AUTO_TOP_K = 6
+AUTO_BUDGET = 1200
 
 CATEGORY_NAMES = {
     1: "Multi-Hop",
@@ -43,9 +64,197 @@ CATEGORY_NAMES = {
     5: "Adversarial",
 }
 ANSWERABLE_CATEGORIES = (1, 2, 3, 4)
+PIPELINE_CHOICES = ("raw", "enriched")
+SPLIT_CHOICES = ("all", "dev2", "test8")
 
 if str(RUNTIME_ROOT) not in sys.path:
     sys.path.insert(0, str(RUNTIME_ROOT))
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+try:
+    from benchmarks import locomo_qa_eval as qa_eval
+except ImportError:
+    import locomo_qa_eval as qa_eval  # type: ignore[no-redef]
+
+_MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_LOCOMO_DATE_RE = re.compile(
+    r"^\s*(\d{1,2}):(\d{2})\s*(am|pm)\s+on\s+(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})\s*$",
+    re.IGNORECASE,
+)
+_DAY_MONTH_YEAR_RE = re.compile(r"^\s*(\d{1,2})\s+([A-Za-z]+),?\s+(\d{4})\s*$", re.IGNORECASE)
+_MONTH_DAY_YEAR_RE = re.compile(r"^\s*([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})\s*$", re.IGNORECASE)
+
+
+def _get_bitemporal_module():
+    try:
+        from sandbox_v2 import bitemporal as _bt
+
+        return _bt
+    except ImportError:
+        return None
+
+
+def _fallback_parse_session_date(raw: str) -> str | None:
+    """Parse LoCoMo date strings (e.g. '1:56 pm on 8 May, 2023') or ISO dates into UTC ISO-8601."""
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+
+    m = _LOCOMO_DATE_RE.match(s)
+    if m:
+        hour_12, minute, meridiem, day, month_str, year = m.groups()
+        month = _MONTHS.get(month_str.lower())
+        if month is None:
+            return None
+        h = int(hour_12)
+        if not (1 <= h <= 12):
+            return None
+        mer = meridiem.lower()
+        if mer == "am":
+            hour = 0 if h == 12 else h
+        else:
+            hour = 12 if h == 12 else h + 12
+        try:
+            dt = datetime(int(year), month, int(day), hour, int(minute), 0, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        return dt.isoformat()
+
+    try:
+        iso_candidate = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        dt = datetime.fromisoformat(iso_candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.isoformat()
+    except ValueError:
+        pass
+
+    m_dmy = _DAY_MONTH_YEAR_RE.match(s)
+    if m_dmy:
+        day, month_str, year = m_dmy.groups()
+        month = _MONTHS.get(month_str.lower())
+        if month is not None:
+            try:
+                return datetime(int(year), month, int(day), 0, 0, 0, tzinfo=timezone.utc).isoformat()
+            except ValueError:
+                return None
+
+    m_mdy = _MONTH_DAY_YEAR_RE.match(s)
+    if m_mdy:
+        month_str, day, year = m_mdy.groups()
+        month = _MONTHS.get(month_str.lower())
+        if month is not None:
+            try:
+                return datetime(int(year), month, int(day), 0, 0, 0, tzinfo=timezone.utc).isoformat()
+            except ValueError:
+                return None
+
+    return None
+
+
+def parse_session_date(raw: str) -> str | None:
+    """Delegate to sandbox_v2.bitemporal.parse_session_date when available, normalizing to UTC ISO-8601."""
+    bt = _get_bitemporal_module()
+    if bt is not None and hasattr(bt, "parse_session_date"):
+        parsed = bt.parse_session_date(raw)
+        if isinstance(parsed, datetime):
+            dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        if isinstance(parsed, str) and parsed.strip():
+            return parsed.strip()
+        return None
+    return _fallback_parse_session_date(raw)
+
+
+def anchor_view(text: str, ref_ts_or_iso: Any, tz: Any = timezone.utc) -> str:
+    """Delegate to sandbox_v2.bitemporal.anchor_view when available, else return text unchanged."""
+    bt = _get_bitemporal_module()
+    if bt is not None and hasattr(bt, "anchor_view"):
+        return bt.anchor_view(text, ref_ts_or_iso, tz=tz)
+    return text
+
+
+def _turn_iso_timestamp(
+    session_date: str,
+    turn_in_session: int,
+    *,
+    fallback_now: float,
+    turn_counter: int,
+    min_epoch: float | None = None,
+) -> tuple[str, float]:
+    """Compute real UTC ISO timestamp for a turn with +turn_in_session seconds monotonic tie-breaking."""
+    from sandbox_v2.schema import iso_time
+
+    parsed = parse_session_date(session_date)
+    if parsed:
+        iso_norm = parsed[:-1] + "+00:00" if parsed.endswith(("Z", "z")) else parsed
+        dt = datetime.fromisoformat(iso_norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        turn_dt = dt + timedelta(seconds=int(turn_in_session))
+        epoch = turn_dt.timestamp()
+        if min_epoch is not None and epoch <= min_epoch:
+            epoch = min_epoch + 1.0
+        return iso_time(epoch), epoch
+
+    epoch = fallback_now - (10000 - turn_counter)
+    if min_epoch is not None and epoch <= min_epoch:
+        epoch = min_epoch + 1.0
+    return iso_time(epoch), epoch
+
+
+def select_split_conversations(
+    raw_data: list[dict[str, Any]],
+    split: str = "all",
+    limit_convs: int | None = None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Partition LoCoMo-10 into all (0..9), dev2 (0..1), or test8 (2..9) while preserving conv_idx."""
+    if split not in SPLIT_CHOICES:
+        raise ValueError(f"Unsupported split {split!r}; expected one of {SPLIT_CHOICES}")
+    if split == "dev2":
+        selected = [(i, c) for i, c in enumerate(raw_data) if i < 2]
+    elif split == "test8":
+        selected = [(i, c) for i, c in enumerate(raw_data) if i >= 2]
+    else:
+        selected = list(enumerate(raw_data))
+    if limit_convs is not None:
+        selected = selected[: max(1, int(limit_convs))]
+    return selected
+
+
+def _git_sha(repo_root: Path = REPO_ROOT) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        sha = proc.stdout.strip()
+        return sha if proc.returncode == 0 and sha else "unknown"
+    except Exception:
+        return "unknown"
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -90,10 +299,9 @@ def _download_dataset(dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".tmp")
     print(f"Downloading LoCoMo-10 dataset from {LOCOMO_URL} -> {dest} ...")
-    req = urllib.request.Request(LOCOMO_URL, headers={"User-Agent": "dsh-local-memory-benchmark/1.0"})
+    req = urllib.request.Request(LOCOMO_URL, headers={"User-Agent": "dsh-local-memory-benchmark/2.0"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = resp.read()
-    # Validate JSON before moving into place.
     parsed = json.loads(data.decode("utf-8"))
     if not isinstance(parsed, list) or not parsed:
         raise ValueError("Downloaded LoCoMo payload is not a non-empty JSON list")
@@ -181,11 +389,21 @@ def _batch_sync_vectors(conn, embedder, *, batch_size: int = 16) -> int:
     return written
 
 
-def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedder) -> tuple[Path, dict[int, str], dict]:
+def _build_conversation_db(
+    tmp_dir: Path,
+    conv_idx: int,
+    sample: dict,
+    *,
+    embedder,
+    pipeline: str = "raw",
+) -> tuple[Path, dict[int, str], dict]:
+    if pipeline not in PIPELINE_CHOICES:
+        raise ValueError(f"Unsupported pipeline {pipeline!r}; expected one of {PIPELINE_CHOICES}")
+
+    from sandbox_v2 import retrieval_index as shadow
     from sandbox_v2.core import ingest, security, text as core_text
-    from sandbox_v2.retrieval_index import sync_clean_fts_incremental
     from sandbox_v2.sandbox_guard import connect
-    from sandbox_v2.schema import RETENTION, iso_time, transaction
+    from sandbox_v2.schema import RETENTION, transaction
 
     db_path = tmp_dir / f"locomo_conv_{conv_idx:02d}.sqlite"
     conv = sample["conversation"]
@@ -196,12 +414,15 @@ def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedd
     valid_dia_ids: set[str] = set()
     cred_guarded_turns = 0
     turns_with_caption = 0
+    turn_next_edges = 0
     turn_counter = 0
+    last_epoch: float | None = None
 
     with closing(connect(db_path, create=True)) as conn:
         with transaction(conn):
             for sess_idx, session_date, turns in sessions:
-                for turn in turns:
+                prev_cid: int | None = None
+                for sess_turn_idx, turn in enumerate(turns, 1):
                     turn_counter += 1
                     dia_id = str(turn["dia_id"])
                     valid_dia_ids.add(dia_id)
@@ -217,7 +438,13 @@ def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedd
                     if security.contains_credential(body, subject):
                         cred_guarded_turns += 1
 
-                    ts = iso_time(now - (10000 - turn_counter))
+                    ts, last_epoch = _turn_iso_timestamp(
+                        session_date,
+                        sess_turn_idx,
+                        fallback_now=now,
+                        turn_counter=turn_counter,
+                        min_epoch=last_epoch,
+                    )
                     source = f"locomo/conv_{conv_idx:02d}/s{sess_idx:02d}/{dia_id}"
                     meta_json = json.dumps({"actor": speaker, "actor_src": "turn_speaker"}, ensure_ascii=False)
                     mid = conn.execute(
@@ -257,9 +484,17 @@ def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedd
                         "VALUES(?, 'L_long', ?, ?, NULL, 'user')",
                         (mid, RETENTION["L_long"][0], now),
                     )
+                    if pipeline == "enriched" and prev_cid is not None:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO edges(src_id, dst_id, type, weight) VALUES(?, ?, 'turn_next', 1.0)",
+                            (prev_cid, cid),
+                        )
+                        shadow.depend(conn, "turn_lead", prev_cid, "ctx_lead", cid)
+                        turn_next_edges += 1
+                    prev_cid = cid
                     rev_map[mid] = dia_id
 
-        sync_clean_fts_incremental(conn)
+        shadow.sync_clean_fts_incremental(conn)
         vectors_written = _batch_sync_vectors(conn, embedder, batch_size=16) if embedder is not None else 0
 
     stats = {
@@ -267,25 +502,41 @@ def _build_conversation_db(tmp_dir: Path, conv_idx: int, sample: dict, *, embedd
         "sessions": len(sessions),
         "turns_with_caption": turns_with_caption,
         "credential_guarded_turns": cred_guarded_turns,
+        "turn_next_edges": turn_next_edges,
         "vectors_written": vectors_written,
         "valid_dia_ids": valid_dia_ids,
     }
     return db_path, rev_map, stats
 
 
+def _new_retrieval_bucket() -> dict[str, list[float]]:
+    return {
+        "hit1": [],
+        "hit3": [],
+        "hit6": [],
+        "hit8": [],
+        "ev_r3": [],
+        "ev_r5": [],
+        "ev_r8": [],
+        "mrr": [],
+    }
+
+
 def _summarize_mode(acc: dict) -> dict:
     by_cat = {}
     for cat_id in ANSWERABLE_CATEGORIES:
         cat_name = CATEGORY_NAMES[cat_id]
-        b = acc["by_category"].get(cat_name, {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "ev_r5": [], "mrr": []})
+        b = acc["by_category"].get(cat_name, _new_retrieval_bucket())
         n = len(b["hit1"])
         by_cat[cat_name] = {
             "n": n,
             "recall_at_1": round(statistics.mean(b["hit1"]), 4) if n else 0.0,
             "recall_at_3": round(statistics.mean(b["hit3"]), 4) if n else 0.0,
             "recall_at_6": round(statistics.mean(b["hit6"]), 4) if n else 0.0,
+            "recall_at_8": round(statistics.mean(b["hit8"]), 4) if n else 0.0,
             "evidence_recall_at_3": round(statistics.mean(b["ev_r3"]), 4) if n else 0.0,
             "evidence_recall_at_5": round(statistics.mean(b["ev_r5"]), 4) if n else 0.0,
+            "evidence_recall_at_8": round(statistics.mean(b["ev_r8"]), 4) if n else 0.0,
             "mrr": round(statistics.mean(b["mrr"]), 4) if n else 0.0,
         }
 
@@ -295,8 +546,10 @@ def _summarize_mode(acc: dict) -> dict:
         "recall_at_1": round(statistics.mean(acc["hit1"]), 4) if total_n else 0.0,
         "recall_at_3": round(statistics.mean(acc["hit3"]), 4) if total_n else 0.0,
         "recall_at_6": round(statistics.mean(acc["hit6"]), 4) if total_n else 0.0,
+        "recall_at_8": round(statistics.mean(acc["hit8"]), 4) if total_n else 0.0,
         "evidence_recall_at_3": round(statistics.mean(acc["ev_r3"]), 4) if total_n else 0.0,
         "evidence_recall_at_5": round(statistics.mean(acc["ev_r5"]), 4) if total_n else 0.0,
+        "evidence_recall_at_8": round(statistics.mean(acc["ev_r8"]), 4) if total_n else 0.0,
         "mrr": round(statistics.mean(acc["mrr"]), 4) if total_n else 0.0,
         "latency_p50_ms": _percentile(acc["latencies"], 0.50),
         "latency_p95_ms": _percentile(acc["latencies"], 0.95),
@@ -316,7 +569,7 @@ def _summarize_adversarial(acc: dict) -> dict:
     }
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
     parser.add_argument("--download", action="store_true", help="Download official locomo10.json if missing or refresh")
@@ -326,9 +579,54 @@ def main() -> None:
         default=Path(os.environ["DSH_MEM_MODEL_ROOT"]) if os.environ.get("DSH_MEM_MODEL_ROOT") else None,
     )
     parser.add_argument("--fts-only", action="store_true", help="Run CPU-only FTS5 baseline without GPU models")
-    parser.add_argument("--limit-convs", type=int, default=None, help="Optional limit on number of conversations (default: all 10)")
+    parser.add_argument("--limit-convs", type=int, default=None, help="Optional limit on number of conversations")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--pipeline",
+        choices=PIPELINE_CHOICES,
+        default="raw",
+        help="Indexing pipeline: 'raw' (default) or 'enriched' (wires intra-session chunks.id turn_next edges)",
+    )
+    parser.add_argument(
+        "--split",
+        choices=SPLIT_CHOICES,
+        default="all",
+        help="Dataset split: 'all' (convs 0-9), 'dev2' (convs 0-1), or 'test8' (convs 2-9)",
+    )
+
+    # Optional end-to-end QA evaluation flags (disabled by default: 100% offline & $0).
+    parser.add_argument("--qa-eval", action="store_true", help="Enable end-to-end QA Reader + Token-F1/EM + Judge")
+    parser.add_argument("--qa-all-modes", action="store_true", help="Run --qa-eval on all ablation modes instead of primary mode")
+    parser.add_argument("--reader-model", type=str, default="gpt-4o-mini")
+    parser.add_argument("--judge-model", type=str, default="gpt-4o-mini")
+    parser.add_argument(
+        "--llm-base-url",
+        type=str,
+        default=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    )
+    parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY")
+    parser.add_argument("--judge-runs", type=int, choices=(1, 3), default=3)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--max-cost-usd", type=float, default=10.0)
+    parser.add_argument("--qa-cache", type=Path, default=DEFAULT_QA_CACHE)
+    parser.add_argument("--save-preds", type=Path, default=None)
+    parser.add_argument(
+        "--dry-run-cost",
+        action="store_true",
+        help="Estimate QA Reader + Judge tokens and USD cost with zero network calls and exit 0",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    # Anti-leakage guard: refuse tracked-repo paths for predictions or QA cache before doing any work.
+    if args.save_preds is not None:
+        qa_eval.validate_external_path(args.save_preds, REPO_ROOT, flag_name="--save-preds")
+    if args.qa_eval or args.dry_run_cost:
+        qa_eval.validate_external_path(args.qa_cache, REPO_ROOT, flag_name="--qa-cache")
 
     if args.download or not args.dataset.is_file():
         if args.download:
@@ -338,21 +636,83 @@ def main() -> None:
                 f"LoCoMo dataset not found at {args.dataset}. Re-run with --download or --dataset <path>.",
                 file=sys.stderr,
             )
-            sys.exit(2)
+            return 2
 
-    raw_data = json.loads(args.dataset.read_text(encoding="utf-8"))
-    if args.limit_convs is not None:
-        raw_data = raw_data[: max(1, args.limit_convs)]
+    dataset_bytes = args.dataset.read_bytes()
+    dataset_sha256 = hashlib.sha256(dataset_bytes).hexdigest()
+    raw_data = json.loads(dataset_bytes.decode("utf-8"))
+    selected_convs = select_split_conversations(raw_data, split=args.split, limit_convs=args.limit_convs)
+    git_sha = _git_sha(REPO_ROOT)
+
+    full_gpu = bool(not args.fts_only and args.model_root and args.model_root.is_dir())
+    planned_mode_count = (3 if full_gpu else 1) if args.qa_all_modes else 1
+
+    if args.dry_run_cost:
+        n_cat1_to_4 = sum(
+            1
+            for _, sample in selected_convs
+            for qa in (sample.get("qa") or [])
+            if int(qa["category"]) in ANSWERABLE_CATEGORIES
+        )
+        n_cat5 = sum(
+            1
+            for _, sample in selected_convs
+            for qa in (sample.get("qa") or [])
+            if int(qa["category"]) == 5
+        )
+        est = qa_eval.estimate_run_cost(
+            n_cat1_to_4=n_cat1_to_4,
+            n_cat5=n_cat5,
+            reader_model=args.reader_model,
+            judge_model=args.judge_model,
+            judge_runs=args.judge_runs,
+            n_modes=planned_mode_count,
+        )
+        est.update(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "pipeline": args.pipeline,
+                "split": args.split,
+                "conversations": len(selected_convs),
+                "conversation_indices": [i for i, _ in selected_convs],
+                "max_cost_usd": round(float(args.max_cost_usd), 4),
+                "within_budget": est["estimated_cost_usd"]["total"] <= float(args.max_cost_usd),
+                "dataset_sha256": dataset_sha256,
+                "prompt_sha256": qa_eval.PROMPT_SHA256,
+                "git_sha": git_sha,
+            }
+        )
+        qa_eval.assert_no_secrets(est)
+        print(json.dumps(est, ensure_ascii=False, indent=2))
+        return 0
 
     from sandbox_v2 import retrieval, retrieval_index
     from sandbox_v2.sandbox_guard import connect
+
+    qa_client = None
+    qa_runner = None
+    if args.qa_eval:
+        qa_client = qa_eval.OpenAICompatClient(
+            base_url=args.llm_base_url,
+            api_key_env=args.api_key_env,
+            cache_path=args.qa_cache,
+            repo_root=REPO_ROOT,
+            max_cost_usd=args.max_cost_usd,
+        )
+        qa_runner = qa_eval.LoCoMoQAEvaluator(
+            client=qa_client,
+            reader_model=args.reader_model,
+            judge_model=args.judge_model,
+            judge_runs=args.judge_runs,
+            seed=args.seed,
+            anchor_fn=lambda text, ref: anchor_view(text, ref, tz=timezone.utc),
+        )
 
     with tempfile.TemporaryDirectory(prefix="dsh-locomo-bench-") as raw_tmp:
         tmp_dir = Path(raw_tmp)
         os.environ["DSH_MEM_SANDBOX"] = "1"
         os.environ["DSH_MEM_SANDBOX_TEST_ROOT"] = str(tmp_dir)
 
-        full_gpu = bool(not args.fts_only and args.model_root and args.model_root.is_dir())
         supervisor = None
         embedder = None
         reranker = None
@@ -379,66 +739,90 @@ def main() -> None:
                 ("L0_dual_0.6b_c1", dict(level="L0", profile="c1_live", embedder=embedder, reranker=reranker, model="0.6b"))
             )
 
+        qa_target_modes = {name for name, _ in modes} if args.qa_all_modes else {modes[-1][0]}
+
         accumulators = {
-            name: {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "ev_r5": [], "mrr": [], "latencies": [], "by_category": {}}
+            name: {**_new_retrieval_bucket(), "latencies": [], "by_category": {}}
             for name, _ in modes
         }
         adv_accumulators = {
             name: {"total": 0, "non_empty": 0, "hit3": [], "counts": [], "latencies": []}
             for name, _ in modes
         }
+        qa_answerable_records: dict[str, list[dict[str, Any]]] = {name: [] for name in qa_target_modes}
+        qa_adversarial_records: dict[str, list[dict[str, Any]]] = {name: [] for name in qa_target_modes}
+        pred_rows: list[dict[str, Any]] = []
 
         total_turns = 0
         total_sessions = 0
         total_caption_turns = 0
         total_cred_guarded_turns = 0
+        total_turn_next_edges = 0
         total_qa_raw = 0
+        total_answerable_all = 0
         skipped_no_evidence = 0
         embed_total_s = 0.0
 
         try:
-            for conv_idx, sample in enumerate(raw_data):
+            for pos, (conv_idx, sample) in enumerate(selected_convs, 1):
                 t_build = time.perf_counter()
-                db_path, rev_map, stats = _build_conversation_db(tmp_dir, conv_idx, sample, embedder=embedder)
+                db_path, rev_map, stats = _build_conversation_db(
+                    tmp_dir,
+                    conv_idx,
+                    sample,
+                    embedder=embedder,
+                    pipeline=args.pipeline,
+                )
                 build_s = time.perf_counter() - t_build
                 embed_total_s += build_s
                 total_turns += stats["turns"]
                 total_sessions += stats["sessions"]
                 total_caption_turns += stats["turns_with_caption"]
                 total_cred_guarded_turns += stats["credential_guarded_turns"]
+                total_turn_next_edges += stats["turn_next_edges"]
 
                 valid_dia_ids = stats["valid_dia_ids"]
-                answerable_qas = []
-                adversarial_qas = []
-                for qa in sample.get("qa") or []:
+                answerable_qas: list[tuple[str, int, str, str, set[str]]] = []
+                adversarial_qas: list[tuple[str, str, str, set[str]]] = []
+                for qa_idx, qa in enumerate(sample.get("qa") or []):
                     total_qa_raw += 1
+                    qa_uid = f"conv{conv_idx:02d}_q{qa_idx:04d}"
                     cat_id = int(qa["category"])
+                    question = str(qa["question"])
                     ev_ids = _parse_evidence_ids(qa.get("evidence") or [], valid_dia_ids)
                     if cat_id in ANSWERABLE_CATEGORIES:
+                        total_answerable_all += 1
+                        gold_ans = "" if qa.get("answer") is None else str(qa.get("answer"))
                         if not ev_ids:
                             skipped_no_evidence += 1
-                            continue
-                        answerable_qas.append((cat_id, qa["question"], ev_ids))
+                        answerable_qas.append((qa_uid, cat_id, question, gold_ans, ev_ids))
                     elif cat_id == 5:
-                        adversarial_qas.append((qa["question"], ev_ids))
+                        adv_ans = "" if qa.get("adversarial_answer") is None else str(qa.get("adversarial_answer"))
+                        adversarial_qas.append((qa_uid, question, adv_ans, ev_ids))
 
+                ev_linked_count = sum(1 for _, _, _, _, ev in answerable_qas if ev)
                 print(
-                    f"[Conv {conv_idx + 1}/{len(raw_data)}] {stats['turns']} turns ({stats['sessions']} sessions, "
+                    f"[Conv {pos}/{len(selected_convs)} (id={conv_idx})] {stats['turns']} turns "
+                    f"({stats['sessions']} sessions, pipeline={args.pipeline}, turn_next={stats['turn_next_edges']}, "
                     f"cred_guarded={stats['credential_guarded_turns']}) indexed in {build_s:.1f}s | "
-                    f"{len(answerable_qas)} answerable + {len(adversarial_qas)} adversarial QAs"
+                    f"{ev_linked_count}/{len(answerable_qas)} answerable + {len(adversarial_qas)} adversarial QAs"
                 )
 
                 with closing(connect(db_path, read_only=True)) as conn:
                     for mode_name, cfg in modes:
                         acc = accumulators[mode_name]
-                        for cat_id, question, ev_ids in answerable_qas:
+                        run_qa = bool(qa_runner is not None and mode_name in qa_target_modes)
+
+                        for qa_uid, cat_id, question, gold_ans, ev_ids in answerable_qas:
+                            if not ev_ids and not run_qa:
+                                continue
                             t0 = time.perf_counter()
                             items, _meta = retrieval.recall(
                                 conn,
                                 question,
                                 purpose="active",
-                                top_k=6,
-                                budget=2400,
+                                top_k=ACTIVE_TOP_K,
+                                budget=ACTIVE_BUDGET,
                                 deadline=time.monotonic() + 10.0,
                                 now=time.time(),
                                 context={"zone": "daily", "explicit": False, "mode": "active"},
@@ -451,7 +835,6 @@ def main() -> None:
                                 use_prewarm=False,
                             )
                             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                            acc["latencies"].append(elapsed_ms)
 
                             ranked: list[str] = []
                             seen: set[str] = set()
@@ -461,45 +844,69 @@ def main() -> None:
                                     seen.add(dia_id)
                                     ranked.append(dia_id)
 
-                            hit1 = int(any(d in ev_ids for d in ranked[:1]))
-                            hit3 = int(any(d in ev_ids for d in ranked[:3]))
-                            hit6 = int(any(d in ev_ids for d in ranked[:6]))
-                            ev_r3 = len(ev_ids & set(ranked[:3])) / len(ev_ids)
-                            ev_r5 = len(ev_ids & set(ranked[:5])) / len(ev_ids)
-                            rr = 0.0
-                            for rank, dia_id in enumerate(ranked, 1):
-                                if dia_id in ev_ids:
-                                    rr = 1.0 / rank
-                                    break
+                            if ev_ids:
+                                acc["latencies"].append(elapsed_ms)
+                                hit1 = int(any(d in ev_ids for d in ranked[:1]))
+                                hit3 = int(any(d in ev_ids for d in ranked[:3]))
+                                hit6 = int(any(d in ev_ids for d in ranked[:6]))
+                                hit8 = int(any(d in ev_ids for d in ranked[:8]))
+                                ev_r3 = len(ev_ids & set(ranked[:3])) / len(ev_ids)
+                                ev_r5 = len(ev_ids & set(ranked[:5])) / len(ev_ids)
+                                ev_r8 = len(ev_ids & set(ranked[:8])) / len(ev_ids)
+                                rr = 0.0
+                                for rank, dia_id in enumerate(ranked, 1):
+                                    if dia_id in ev_ids:
+                                        rr = 1.0 / rank
+                                        break
 
-                            acc["hit1"].append(hit1)
-                            acc["hit3"].append(hit3)
-                            acc["hit6"].append(hit6)
-                            acc["ev_r3"].append(ev_r3)
-                            acc["ev_r5"].append(ev_r5)
-                            acc["mrr"].append(rr)
+                                acc["hit1"].append(hit1)
+                                acc["hit3"].append(hit3)
+                                acc["hit6"].append(hit6)
+                                acc["hit8"].append(hit8)
+                                acc["ev_r3"].append(ev_r3)
+                                acc["ev_r5"].append(ev_r5)
+                                acc["ev_r8"].append(ev_r8)
+                                acc["mrr"].append(rr)
 
-                            cat_name = CATEGORY_NAMES[cat_id]
-                            bucket = acc["by_category"].setdefault(
-                                cat_name, {"hit1": [], "hit3": [], "hit6": [], "ev_r3": [], "ev_r5": [], "mrr": []}
-                            )
-                            bucket["hit1"].append(hit1)
-                            bucket["hit3"].append(hit3)
-                            bucket["hit6"].append(hit6)
-                            bucket["ev_r3"].append(ev_r3)
-                            bucket["ev_r5"].append(ev_r5)
-                            bucket["mrr"].append(rr)
+                                cat_name = CATEGORY_NAMES[cat_id]
+                                bucket = acc["by_category"].setdefault(cat_name, _new_retrieval_bucket())
+                                bucket["hit1"].append(hit1)
+                                bucket["hit3"].append(hit3)
+                                bucket["hit6"].append(hit6)
+                                bucket["hit8"].append(hit8)
+                                bucket["ev_r3"].append(ev_r3)
+                                bucket["ev_r5"].append(ev_r5)
+                                bucket["ev_r8"].append(ev_r8)
+                                bucket["mrr"].append(rr)
 
-                        # Category 5 (Adversarial, unanswerable) evaluated separately under purpose="auto".
+                            if run_qa:
+                                qa_res = qa_runner.evaluate_answerable(question, gold_ans, cat_id, items)
+                                rec = {
+                                    "qa_uid": qa_uid,
+                                    "conv_idx": conv_idx,
+                                    "mode": mode_name,
+                                    "category": cat_id,
+                                    "category_name": CATEGORY_NAMES[cat_id],
+                                    "has_evidence": bool(ev_ids),
+                                    "retrieved_dia_ids": ranked,
+                                    "question": question,
+                                    "gold_answer": gold_ans,
+                                    **qa_res,
+                                }
+                                qa_answerable_records[mode_name].append(rec)
+                                if args.save_preds is not None:
+                                    pred_rows.append(rec)
+
+                        # Category 5 (Adversarial, unanswerable) strictly isolated under purpose="auto".
                         adv = adv_accumulators[mode_name]
-                        for question, ev_ids in adversarial_qas:
+                        for qa_uid, question, adv_ans, ev_ids in adversarial_qas:
                             t0 = time.perf_counter()
                             items, _meta = retrieval.recall(
                                 conn,
                                 question,
                                 purpose="auto",
-                                top_k=6,
-                                budget=1200,
+                                top_k=AUTO_TOP_K,
+                                budget=AUTO_BUDGET,
                                 deadline=time.monotonic() + 10.0,
                                 now=time.time(),
                                 context={"zone": "daily", "explicit": False, "mode": "active"},
@@ -526,49 +933,124 @@ def main() -> None:
                             if ev_ids:
                                 adv["hit3"].append(int(any(d in ev_ids for d in ranked[:3])))
 
+                            if run_qa:
+                                adv_res = qa_runner.evaluate_adversarial(question, adv_ans, items)
+                                rec = {
+                                    "qa_uid": qa_uid,
+                                    "conv_idx": conv_idx,
+                                    "mode": mode_name,
+                                    "category": 5,
+                                    "category_name": CATEGORY_NAMES[5],
+                                    "retrieved_dia_ids": ranked,
+                                    "question": question,
+                                    "adversarial_answer": adv_ans,
+                                    **adv_res,
+                                }
+                                qa_adversarial_records[mode_name].append(rec)
+                                if args.save_preds is not None:
+                                    pred_rows.append(rec)
+
                 retrieval_index.clear_ram(db_path)
         finally:
             if supervisor is not None:
                 supervisor.close()
 
-        report = {
+        secret_values = qa_client.secret_values if qa_client is not None else ()
+        env_key = os.environ.get(args.api_key_env, "").strip()
+        if env_key and env_key not in secret_values:
+            secret_values = (*secret_values, env_key)
+
+        report: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "benchmark": "LoCoMo-10 (Snap Research public long-term conversational memory benchmark)",
             "source_url": LOCOMO_URL,
             "mode": "full_dual_0.6b" if full_gpu else "fts_only",
+            "provenance": {
+                "schema_version": SCHEMA_VERSION,
+                "pipeline": args.pipeline,
+                "split": args.split,
+                "dataset_sha256": dataset_sha256,
+                "prompt_sha256": qa_eval.PROMPT_SHA256,
+                "git_sha": git_sha,
+                "allow_private": {"active": True, "auto": False},
+                "top_k": {"active": ACTIVE_TOP_K, "auto": AUTO_TOP_K},
+                "budget": {"active": ACTIVE_BUDGET, "auto": AUTO_BUDGET},
+                "stemmer": qa_eval.STEMMER_BACKEND,
+            },
             "hardware": _hardware_info(),
             "dataset_stats": {
-                "conversations": len(raw_data),
+                "conversations": len(selected_convs),
+                "conversation_indices": [i for i, _ in selected_convs],
                 "total_sessions": total_sessions,
                 "total_turns": total_turns,
                 "turns_with_blip_caption": total_caption_turns,
                 "credential_guarded_turns": total_cred_guarded_turns,
+                "turn_next_edges": total_turn_next_edges,
                 "total_qa_raw": total_qa_raw,
+                "total_answerable_qa_cat1_to_4": total_answerable_all,
                 "evaluated_answerable_qa_cat1_to_4": len(accumulators[modes[0][0]]["hit1"]),
                 "evaluated_adversarial_qa_cat5": adv_accumulators[modes[0][0]]["total"],
                 "skipped_missing_or_malformed_evidence": skipped_no_evidence,
                 "indexing_total_seconds": round(embed_total_s, 1),
             },
             "metric_definitions": {
-                "recall_at_1": "Fraction of QA items where at least one gold evidence dia_id appears at rank 1 (Hit@1).",
-                "recall_at_3": "Fraction of QA items where at least one gold evidence dia_id appears in top 3 (Hit@3).",
-                "recall_at_6": "Fraction of QA items where at least one gold evidence dia_id appears in top 6 (Hit@6; c1_live caps auto at 3 items and active at 3 items, expanding up to 5 on multi-hop signals — see evidence_recall_at_5).",
-                "evidence_recall_at_3": "Mean fraction of all gold evidence dia_ids recovered in top 3 (important for Multi-Hop QA with multiple evidence turns).",
-                "evidence_recall_at_5": "Mean fraction of all gold evidence dia_ids recovered in top 5 (captures active multi-hop dynamic ceiling up to 5 slots).",
+                "recall_at_1": "Fraction of evidence-linked QA items where at least one gold evidence dia_id appears at rank 1 (Hit@1).",
+                "recall_at_3": "Fraction of evidence-linked QA items where at least one gold evidence dia_id appears in top 3 (Hit@3).",
+                "recall_at_6": "Fraction of evidence-linked QA items where at least one gold evidence dia_id appears in top 6 (Hit@6).",
+                "recall_at_8": "Fraction of evidence-linked QA items where at least one gold evidence dia_id appears in top 8 (Hit@8; matches active top_k=8).",
+                "evidence_recall_at_3": "Mean fraction of all gold evidence dia_ids recovered in top 3 (important for Multi-Hop QA).",
+                "evidence_recall_at_5": "Mean fraction of all gold evidence dia_ids recovered in top 5.",
+                "evidence_recall_at_8": "Mean fraction of all gold evidence dia_ids recovered in top 8 (captures active multi-hop expansion up to 8 slots).",
                 "mrr": "Mean Reciprocal Rank of the highest-ranked gold evidence dia_id.",
-                "c1_top_k_cap": {"auto": 3, "active_default": 3, "active_multihop": 5},
-                "credential_guard_note": "Turns matching security.contains_credential() (e.g., false-positive 'basic <8+chars>' regex matches) are kept unedited and excluded by the real runtime guard, never sanitized.",
+                "denominator_parity_note": "Retrieval Recall@K uses n=1,535 evidence-linked Cat 1-4 QAs; end-to-end --qa-eval scores all n=1,540 Cat 1-4 QAs and keeps n=446 Cat 5 Adversarial strictly isolated in cat5_adversarial.",
+                "credential_guard_note": "Turns matching security.contains_credential() are kept unedited and excluded by the real runtime guard, never sanitized.",
                 "category_5_note": "LoCoMo Category 5 (Adversarial) questions are unanswerable premise-swapped queries; evaluated separately under purpose='auto' to measure backend abstention vs distractor-turn retrieval.",
             },
             "results_cat1_to_4": {name: _summarize_mode(accumulators[name]) for name, _ in modes},
             "results_cat5_adversarial_auto": {name: _summarize_adversarial(adv_accumulators[name]) for name, _ in modes},
         }
 
+        if qa_runner is not None and qa_client is not None:
+            report["qa_eval"] = {
+                "reader_model": args.reader_model,
+                "judge_model": args.judge_model,
+                "judge_runs": args.judge_runs,
+                "seed": args.seed,
+                "stemmer": qa_eval.STEMMER_BACKEND,
+                "prompt_sha256": qa_eval.PROMPT_SHA256,
+                "reader_prompt_sha256": qa_eval.READER_PROMPT_SHA256,
+                "judge_answerable_prompt_sha256": qa_eval.JUDGE_ANSWERABLE_PROMPT_SHA256,
+                "judge_adversarial_prompt_sha256": qa_eval.JUDGE_ADVERSARIAL_PROMPT_SHA256,
+                "usage": qa_client.usage_summary(),
+                "results_cat1_to_4": {
+                    name: qa_eval.summarize_qa_answerable(qa_answerable_records[name], CATEGORY_NAMES)
+                    for name, _ in modes
+                    if name in qa_target_modes
+                },
+                "cat5_adversarial": {
+                    name: qa_eval.summarize_qa_adversarial(qa_adversarial_records[name])
+                    for name, _ in modes
+                    if name in qa_target_modes
+                },
+            }
+
+        qa_eval.assert_no_secrets(report, secret_values=secret_values)
+
+        if args.save_preds is not None and pred_rows:
+            qa_eval.assert_no_secrets(pred_rows, secret_values=secret_values)
+            args.save_preds.parent.mkdir(parents=True, exist_ok=True)
+            with args.save_preds.open("w", encoding="utf-8") as fh:
+                for row in pred_rows:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            print(f"Saved {len(pred_rows)} QA prediction records to {args.save_preds}")
+
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"\nLoCoMo benchmark report saved to {args.output}")
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -176,7 +176,7 @@ def slots(values):
 
 
 def rebuild_edges(conn):
-    conn.execute("DELETE FROM edges")
+    conn.execute("DELETE FROM edges WHERE type IN ('temporal', 'entity', 'supersedes')")
     titles, previous, related = {}, {}, defaultdict(list)
 
     def link(left, right, kind, weight):
@@ -223,7 +223,8 @@ def graph_search(conn, query, top_k=10):
     obsolete = {row[0] for row in conn.execute(
         f"SELECT src_id FROM edges WHERE dst_id IN ({params}) AND type='supersedes'", keys)}
     for left, right, kind, weight in conn.execute(f"""SELECT src_id,dst_id,type,weight FROM edges
-            WHERE src_id IN ({params}) OR (type != 'supersedes' AND dst_id IN ({params}))
+            WHERE (src_id IN ({params}) AND type != 'turn_next')
+               OR (type NOT IN ('supersedes', 'turn_next') AND dst_id IN ({params}))
             ORDER BY type='supersedes' DESC LIMIT 200""", keys * 2):
         if kind == "supersedes":
             key, score = right, seeds[left] + 1.

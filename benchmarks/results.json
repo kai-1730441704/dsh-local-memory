@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-24T18:42:41Z",
+  "timestamp_utc": "2026-12-25T02:36:12Z",
   "hardware": {
     "os": "Windows 11",
     "machine": "AMD64",
@@ -27,67 +27,67 @@
       "max_length": 384,
       "timed_runs": 30,
       "vanilla_transformers": {
-        "p50_ms": 49.8,
-        "p95_ms": 59.79,
+        "p50_ms": 47.78,
+        "p95_ms": 50.73,
         "peak_allocated_mib": 1502.9
       },
       "pruned_head_packed_sdpa": {
-        "p50_ms": 37.34,
-        "p95_ms": 38.6,
+        "p50_ms": 43.87,
+        "p95_ms": 45.64,
         "peak_allocated_mib": 1175.2
       },
-      "speedup_p50": 1.33,
+      "speedup_p50": 1.09,
       "vram_saved_mib": 327.7,
       "max_margin_abs_diff": 0.25
     },
     "vram_nvml_mib": {
-      "idle_free_mib": 10850.2,
-      "after_embed_free_mib": 9932.0,
-      "after_dual_0.6b_free_mib": 8404.4,
-      "embed_delta_mib": 918.2,
-      "rerank_delta_mib": 1527.6,
-      "dual_total_delta_mib": 2445.8,
-      "embed_startup_ms": 2205.4,
-      "rerank_startup_ms": 7483.9
+      "idle_free_mib": 10607.0,
+      "after_embed_free_mib": 9655.1,
+      "after_dual_0.6b_free_mib": 8081.6,
+      "embed_delta_mib": 951.9,
+      "rerank_delta_mib": 1573.5,
+      "dual_total_delta_mib": 2525.4,
+      "embed_startup_ms": 2228.1,
+      "rerank_startup_ms": 7487.7
     },
     "scale_latency": {
       "1000_memories": {
         "L3_fts": {
-          "p50_ms": 18.07,
-          "p95_ms": 18.64,
-          "p99_ms": 18.8,
+          "p50_ms": 18.19,
+          "p95_ms": 18.77,
+          "p99_ms": 19.65,
           "samples": 30
         },
         "L2_embed": {
-          "p50_ms": 26.5,
-          "p95_ms": 28.64,
-          "p99_ms": 30.35,
+          "p50_ms": 27.66,
+          "p95_ms": 29.65,
+          "p99_ms": 30.12,
           "samples": 30
         },
         "L0_dual_0.6b_c1": {
-          "p50_ms": 67.27,
-          "p95_ms": 76.28,
-          "p99_ms": 77.32,
+          "p50_ms": 70.71,
+          "p95_ms": 78.66,
+          "p99_ms": 93.82,
           "samples": 30
         }
       },
       "5000_memories": {
         "L3_fts": {
-          "p50_ms": 19.39,
-          "p95_ms": 20.14,
-          "p99_ms": 20.58,
+          "p50_ms": 18.95,
+          "p95_ms": 19.79,
+          "p99_ms": 20.26,
           "samples": 30
         },
         "L2_embed": {
-          "p50_ms": 30.17,
-          "p95_ms": 33.97,
-          "p99_ms": 34.93,
+          "p50_ms": 30.7,
+          "p95_ms": 34.06,
+          "p99_ms": 34.52,
           "samples": 30
         },
         "L0_dual_0.6b_c1": {
-          "p50_ms": 71.92,
-          "p95_ms": 80.12,
-          "p99_ms": 86.2,
+          "p50_ms": 75.77,
+          "p95_ms": 83.17,
+          "p99_ms": 83.23,
           "samples": 30
         }
       }
@@ -99,11 +99,11 @@
       "recall_at_1": 0.6,
       "recall_at_3": 0.6667,
       "recall_at_6": 0.7167,
-      "mrr": 0.6414,
-      "ndcg_at_5": 0.66,
+      "mrr": 0.6422,
+      "ndcg_at_5": 0.6607,
       "forbidden_resurrections": 0,
-      "latency_p50_ms": 65.08,
-      "latency_p95_ms": 89.31,
+      "latency_p50_ms": 65.66,
+      "latency_p95_ms": 88.35,
       "by_category": {
         "cross_lingual": {
           "n": 12,
@@ -127,7 +127,7 @@
           "n": 6,
           "recall_at_1": 0.5,
           "recall_at_3": 0.6667,
-          "mrr": 0.6222
+          "mrr": 0.6306
         },
         "semantic_paraphrase": {
           "n": 16,
@@ -151,8 +151,8 @@
       "mrr": 0.8,
       "ndcg_at_5": 0.8044,
       "forbidden_resurrections": 0,
-      "latency_p50_ms": 35.51,
-      "latency_p95_ms": 39.8,
+      "latency_p50_ms": 37.43,
+      "latency_p95_ms": 42.22,
       "by_category": {
         "cross_lingual": {
           "n": 12,
@@ -200,8 +200,8 @@
       "mrr": 1.0,
       "ndcg_at_5": 1.0,
       "forbidden_resurrections": 0,
-      "latency_p50_ms": 124.59,
-      "latency_p95_ms": 151.17,
+      "latency_p50_ms": 127.08,
+      "latency_p95_ms": 157.75,
       "by_category": {
         "cross_lingual": {
           "n": 12,
@@ -248,8 +248,8 @@
       "false_positives": 57,
       "false_positive_rate": 0.95,
       "avg_items_returned": 4.533,
-      "latency_p50_ms": 57.78,
-      "latency_p95_ms": 101.61,
+      "latency_p50_ms": 57.53,
+      "latency_p95_ms": 98.79,
       "by_category": {
         "casual_chitchat": {
           "total": 15,
@@ -337,8 +337,8 @@
       "false_positives": 15,
       "false_positive_rate": 0.25,
       "avg_items_returned": 0.383,
-      "latency_p50_ms": 30.62,
-      "latency_p95_ms": 33.82,
+      "latency_p50_ms": 31.28,
+      "latency_p95_ms": 35.21,
       "by_category": {
         "casual_chitchat": {
           "total": 15,
@@ -381,11 +381,11 @@
     },
     "L0_dual_0.6b_c1_backend": {
       "queries": 60,
-      "false_positives": 10,
-      "false_positive_rate": 0.1667,
-      "avg_items_returned": 0.283,
-      "latency_p50_ms": 79.21,
-      "latency_p95_ms": 106.66,
+      "false_positives": 8,
+      "false_positive_rate": 0.1333,
+      "avg_items_returned": 0.233,
+      "latency_p50_ms": 81.43,
+      "latency_p95_ms": 115.83,
       "by_category": {
         "casual_chitchat": {
           "total": 15,
@@ -394,8 +394,8 @@
         },
         "lexical_overlap_trap": {
           "total": 20,
-          "false_positives": 3,
-          "false_positive_rate": 0.15
+          "false_positives": 1,
+          "false_positive_rate": 0.05
         },
         "entity_mismatch": {
           "total": 15,
@@ -412,8 +412,6 @@
         "N01",
         "N14",
         "N18",
-        "N25",
-        "N27",
         "N37",
         "N53",
         "N55",
@@ -474,8 +472,8 @@
       "negative": {
         "total": 60,
         "planner_gated": 21,
-        "backend_empty": 34,
-        "evidence_rejected": 4,
+        "backend_empty": 36,
+        "evidence_rejected": 2,
         "false_positives": 1,
         "false_positive_rate": 0.0167,
         "by_category": {
@@ -517,8 +515,8 @@
                 "ext_id": "M086",
                 "mem_id": 86,
                 "tier": "A",
-                "rr": 0.3601,
-                "cos": 0.5196,
+                "rr": 0.3775,
+                "cos": 0.444,
                 "subject": "SQLite Explain Query Plan"
               }
             ]

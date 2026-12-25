@@ -216,6 +216,20 @@ def _erase(c, t, counts):
         c.execute("UPDATE chunks SET parent_id=NULL WHERE parent_id=?", (cid,))
         if generated:
             delete("exp_generated", "chunk_id=?", cid)
+        c.execute(
+            "INSERT INTO vector_dirty(chunk_id,backend,reason,updated_at) "
+            "SELECT e.dst_id, ?, 'turn_next', unixepoch() FROM edges e "
+            "JOIN chunks ch ON ch.id=e.dst_id "
+            "WHERE e.src_id=? AND e.type='turn_next' AND e.dst_id<>? AND ch.status='live' "
+            "ON CONFLICT DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at",
+            (shadow.CTX, cid, cid),
+        )
+        delete(
+            "retrieval_dependencies",
+            "(source_kind='turn_lead' AND source_id=?) OR (target_kind='ctx_lead' AND target_id=?)",
+            str(cid),
+            str(cid),
+        )
         delete("edges", "src_id=? OR dst_id=?", cid, cid)
         delete("chunks_fts", "rowid=?", cid)
         delete("clean_fts", "rowid=?", cid)
@@ -224,6 +238,8 @@ def _erase(c, t, counts):
             delete(table, "chunk_id=?", cid)
         delete("vector_changes", "chunk_id=?", cid)
         delete("governance_retired", "entity='chunk' AND row_id=?", cid)
+    for cid in t.ids["chunk"]:
+        delete("vector_dirty", "chunk_id=?", cid)
     counts["meta"] += clear_associations(c, t)
     if t.ids["chunk"]:
         c.execute("UPDATE meta SET v=hex(randomblob(16)) WHERE k='shadow_id'")
