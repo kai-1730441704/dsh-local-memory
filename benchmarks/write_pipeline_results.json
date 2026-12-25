@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-25T02:06:11Z",
+  "timestamp_utc": "2026-12-25T09:22:00Z",
   "mode": "live_0.6b",
   "total_passed": 5,
   "total_executed": 5,
@@ -10,7 +10,7 @@
       "ordinary_turns_buffered_before_flush": 6,
       "cloud_tasks_for_7_ordinary_turns": 1,
       "cloud_call_reduction_pct": 85.7,
-      "sync_rule_fast_path_ms": 82.92,
+      "sync_rule_fast_path_ms": 126.4,
       "sync_rule_tier": "L_pinned"
     },
     "shadow_same_tx_clean_fts": {
