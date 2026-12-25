@@ -10,6 +10,8 @@ import {
   POLICY_QUESTION, RULE_TITLE, SUPPLEMENT_HINT, correctionOrdering, siblingEntries, selectInjectionItems,
   withProvenance,
 } from './hot-ranking.js';
+import ownerCalendar from './_contracts/owner-date.json' with { type: 'json' };
+import { extractPhotoTags, stripSpeakerPrefix } from './_shared/markers.js';
 import { ownerDate } from './_shared/owner-date.js';
 import { COMPACT_ITEM_MAX_CHARS, NON_COMPACT_ITEM_MAX_CHARS, SIBLING_MAX_CHARS } from './limits.js';
 import { TIME_POLICY } from './policy-tuning.js';
@@ -62,26 +64,26 @@ export function formatAttributionStamp(item, { includeTier = false, zone } = {})
   return `[${[date, actor, prov, tier].filter(Boolean).join('|')}]`;
 }
 
+const numericStamp = new RegExp(ownerCalendar.numeric, 'u');
+
 function toEpochMs(raw) {
   if (raw == null || raw === '') return null;
   if (raw instanceof Date) {
     const t = raw.getTime();
     return Number.isFinite(t) ? t : null;
   }
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw <= 0) return null;
-    return raw < TIME_POLICY.millisecondThreshold ? raw * 1000 : raw;
+  if (typeof raw === 'number' || (typeof raw === 'string' && numericStamp.test(raw.trim()))) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return n > ownerCalendar.msThreshold ? n : n * 1000;
   }
   if (typeof raw === 'string') {
     const s = raw.trim();
     if (!s) return null;
-    if (/^\d+(?:\.\d+)?$/u.test(s)) {
-      const n = Number(s);
-      if (!Number.isFinite(n) || n <= 0) return null;
-      return n < TIME_POLICY.millisecondThreshold ? n * 1000 : n;
-    }
     const parsed = Date.parse(s);
-    return Number.isFinite(parsed) ? parsed : null;
+    if (Number.isFinite(parsed)) return parsed;
+    const day = ownerDate(s);
+    return day ? Date.parse(`${day}T00:00:00Z`) : null;
   }
   return null;
 }
@@ -123,11 +125,9 @@ function formatResolvedDatesTag(resolvedDates, zone) {
 }
 
 function clippedPhotoTag(origText, renderedLine) {
-  const raw = String(origText || '');
-  if (!raw) return '';
-  const found = [...raw.matchAll(/\[Photo:[^\r\n\]]+\]/giu)];
+  const found = extractPhotoTags(origText);
   if (!found.length) return '';
-  const tag = found.at(-1)[0].replace(/\s+/gu, ' ').trim();
+  const tag = found.at(-1).replace(/\s+/gu, ' ').trim();
   if (!tag || renderedLine.toLowerCase().includes(tag.toLowerCase())) return '';
   const chars = [...tag];
   return chars.length > 120 ? `${chars.slice(0, 118).join('').trimEnd()}…]` : tag;
@@ -152,15 +152,25 @@ function extractPrevTurn(item) {
   const full = String(raw.text || raw.snippet || '').replace(/\s+/gu, ' ').trim();
   if (!full) return null;
   let speaker = sanitizeSpeaker(raw.speaker || raw.actor || '');
-  let body = full.replace(/^\[D\d+:\d+\]\s*(?:\([^)]{1,48}\)\s*)?/u, '').trim() || full;
+  let body;
   if (speaker) {
-    const escaped = speaker.replace(/[.*+?^$()|[\]\\]/gu, '\\$&');
-    body = body.replace(new RegExp(`^(?:\\([^)]{1,48}\\)\\s*)?${escaped}\\s*[:：]\\s*`, 'iu'), '').trim() || body;
+    body = stripSpeakerPrefix(full, speaker) || full;
   } else {
-    const m = /^(?:\([^)]{1,48}\)\s*)?([A-Za-z\p{Script=Han}][A-Za-z0-9\p{Script=Han} ._-]{0,23})[:：]\s+(.+)$/u.exec(body);
-    if (m && !/^https?$/iu.test(m[1])) {
-      speaker = sanitizeSpeaker(m[1]);
-      body = m[2].trim();
+    const stripped = stripSpeakerPrefix(full);
+    if (stripped && stripped !== full) {
+      const prefix = full.slice(0, full.length - stripped.length);
+      const m = /([^()\[\]:：]+?)\s*[:：]\s*$/u.exec(prefix);
+      if (m && !/^https?$/iu.test(m[1].trim())) {
+        speaker = sanitizeSpeaker(m[1]);
+      }
+    }
+    body = stripped || full;
+    if (!speaker) {
+      const m = /^(?:\[[^\]\r\n]{1,24}\]\s*)?(?:\([^)\r\n]{1,48}\)\s*)?(\p{Script=Han}[A-Za-z0-9\p{Script=Han} ._-]{0,23})(?:\s*：\s*|:\s+)(.+)$/u.exec(body);
+      if (m) {
+        speaker = sanitizeSpeaker(m[1]);
+        body = m[2].trim();
+      }
     }
   }
   const chars = [...body];
@@ -178,7 +188,7 @@ function fuzzyOwnerTime(saidAt, nowMs, zone) {
   const day = ownerDate(saidAt, zone);
   const today = ownerDate(nowMs, zone);
   if (!day || !today) return '';
-  const diffDays = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / TIME_POLICY.dayMs);
+  const diffDays = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / ownerCalendar.dayMs);
   if (!Number.isFinite(diffDays) || diffDays <= 0) return '';
   if (diffDays === 1) return '昨天';
   if (diffDays === 2) return '前天';
@@ -190,10 +200,8 @@ function fuzzyOwnerTime(saidAt, nowMs, zone) {
 function needsAgeNote(item, now) {
   if (item.tier === 'C' || ['hot', 'correction'].includes(item.kind)) return false;
   const raw = item.last_confirmed_at ?? item.confirmed_at ?? item.last_reinforced_at ?? item.said_at ?? item.mtime;
-  let stamp = Number(raw);
-  if (!Number.isFinite(stamp)) stamp = Date.parse(raw);
-  else if (stamp < TIME_POLICY.millisecondThreshold) stamp *= 1000;
-  return stamp > 0 && now - stamp >= 90 * TIME_POLICY.dayMs;
+  const stamp = toEpochMs(raw);
+  return stamp != null && stamp > 0 && now - stamp >= 90 * ownerCalendar.dayMs;
 }
 
 function formatBody(text) {

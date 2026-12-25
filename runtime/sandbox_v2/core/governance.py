@@ -115,26 +115,16 @@ def _batches(ids, size=300):
 
 def cascade_retire_chunk_ids(conn, chunk_ids, *, reason="manual_retire", delete_chunks=False,
                              preserve_ledger_ownership=False):
+    unique_ids = sorted(set(chunk_ids))
+    if not unique_ids:
+        return 0
+    db.mark_turn_next_dirty(conn, unique_ids, ctx_backend=CTX, table_check=True, include_dependencies=True)
     total = 0
-    has_vdirty = None
-    for keys in _batches(chunk_ids):
-        if has_vdirty is None:
-            has_vdirty = bool(
-                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_dirty'").fetchone()
-            )
+    for keys in _batches(unique_ids):
         total += len(keys)
         group = f"IN ({db.slots(keys)})"
         conn.execute(f"DELETE FROM chunks_fts WHERE rowid {group}", keys)
         conn.execute(f"DELETE FROM vectors WHERE chunk_id {group}", keys)
-        if has_vdirty:
-            conn.execute(
-                f"INSERT INTO vector_dirty(chunk_id,backend,reason,updated_at) "
-                f"SELECT e.dst_id, ?, 'turn_next', unixepoch() FROM edges e "
-                f"JOIN chunks ch ON ch.id = e.dst_id "
-                f"WHERE e.src_id {group} AND e.type = 'turn_next' AND e.dst_id NOT {group} AND ch.status = 'live' "
-                f"ON CONFLICT DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at",
-                [CTX, *keys, *keys],
-            )
         conn.execute(f"DELETE FROM edges WHERE src_id {group} OR dst_id {group}", keys * 2)
         conn.execute(f"UPDATE chunks SET parent_id = NULL WHERE parent_id {group}", keys)
         if not preserve_ledger_ownership:

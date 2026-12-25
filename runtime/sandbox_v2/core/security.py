@@ -7,13 +7,15 @@ from .._contracts import credentials_py
 
 DOC_PLACEHOLDER = credentials_py.DOC_PLACEHOLDER
 _DOC_HEADER = re.compile(
-    r'(?<![a-z0-9_])authorization(?:[ \t]*:[ \t]*bearer[ \t]+<http_token>(?=[(（])'
-    r'|"[ \t]*:[ \t]*f"bearer \{KEY\}"(?=[ \t]*[,}]))',
+    r'(?<![a-z0-9_])authorization(?:[ \t]*:[ \t]*bearer[ \t]+<(?:http_token|your[-_ ]?token)>(?=[(（])'
+    r'|["\'][ \t]*:[ \t]*f["\']bearer \{[^}\r\n]+\}["\'](?=[ \t]*[,}]))',
     re.I | re.ASCII,
 )
 
 
 def _credential_input(value):
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", errors="replace")
     if isinstance(value, str) and ("<" in value or "{" in value):
         return _DOC_HEADER.sub(" ", value)
     return value
@@ -23,28 +25,32 @@ def contains_credential(*values):
     return credentials_py.contains_credential(*map(_credential_input, values))
 
 
-def _configured_forbidden_chars():
-    return os.environ.get("DSH_MEM_FORBIDDEN_CHARS", "")
+def contains_secret_token(*values) -> bool:
+    return credentials_py.contains_secret_token(*values)
+
+
+def redact_credential(text: str, replacement: str = "[REDACTED]") -> str:
+    return credentials_py.redact_credential(text, replacement)
 
 
 def contains_forbidden_char(*values):
-    chars = _configured_forbidden_chars()
+    chars = os.environ.get("DSH_MEM_FORBIDDEN_CHARS", "")
     if not chars:
         return False
-    for value in values:
-        if isinstance(value, str):
-            if any(ch in value for ch in chars):
+    seen, stack = set(), list(values)
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if any(ch in v for ch in chars):
                 return True
-        elif isinstance(value, dict):
-            if any(contains_forbidden_char(k, v) for k, v in value.items()):
-                return True
-        elif isinstance(value, (list, tuple)) and contains_forbidden_char(*value):
-            return True
+        elif isinstance(v, (dict, list, tuple, set, frozenset)) and id(v) not in seen:
+            seen.add(id(v))
+            stack.extend(x for kv in v.items() for x in kv) if isinstance(v, dict) else stack.extend(v)
     return False
 
 
 def sanitize_forbidden_char(value, replacement=""):
-    chars = _configured_forbidden_chars()
+    chars = os.environ.get("DSH_MEM_FORBIDDEN_CHARS", "")
     if not isinstance(value, str) or not chars:
         return value
     for ch in chars:

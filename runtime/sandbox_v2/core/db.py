@@ -175,6 +175,69 @@ def slots(values):
     return ",".join(["?"] * len(values))
 
 
+def mark_turn_next_dirty(conn, chunk_ids, *, ctx_backend="local-0.6b-ctx-v1", table_check=False,
+                         include_dependencies=False):
+    parsed = set()
+    for cid in chunk_ids:
+        if cid is None or isinstance(cid, bool):
+            continue
+        try:
+            parsed.add(int(cid))
+        except (TypeError, ValueError):
+            continue
+    ids = sorted(parsed)
+    if not ids:
+        return 0
+    if table_check and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_dirty'").fetchone():
+        return 0
+    has_deps = include_dependencies and (
+        not table_check
+        or bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='retrieval_dependencies'").fetchone())
+    )
+    id_set = set(ids)
+    targets = set()
+    for offset in range(0, len(ids), 300):
+        keys = ids[offset:offset + 300]
+        group = f"IN ({slots(keys)})"
+        for (dst_id,) in conn.execute(
+            f"SELECT e.dst_id FROM edges e JOIN chunks ch ON ch.id = e.dst_id "
+            f"WHERE e.src_id {group} AND e.type = 'turn_next' AND ch.status = 'live'",
+            keys,
+        ):
+            if dst_id not in id_set:
+                targets.add(int(dst_id))
+        if has_deps:
+            str_keys = [str(k) for k in keys]
+            for (tid,) in conn.execute(
+                f"SELECT target_id FROM retrieval_dependencies "
+                f"WHERE source_kind='turn_lead' AND source_id IN ({slots(str_keys)}) AND target_kind='ctx_lead'",
+                str_keys,
+            ):
+                try:
+                    val = int(tid)
+                except (TypeError, ValueError):
+                    continue
+                if val not in id_set:
+                    targets.add(val)
+    if not targets:
+        return 0
+    written = 0
+    dep_ids = sorted(targets)
+    for offset in range(0, len(dep_ids), 300):
+        dkeys = dep_ids[offset:offset + 300]
+        dgroup = f"IN ({slots(dkeys)})"
+        cur = conn.execute(
+            f"INSERT INTO vector_dirty(chunk_id,backend,reason,updated_at) "
+            f"SELECT id, ?, 'turn_next', unixepoch() FROM chunks WHERE id {dgroup} AND status = 'live' "
+            f"ON CONFLICT DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at",
+            [ctx_backend, *dkeys],
+        )
+        written += cur.rowcount
+    return written
+
+
 def rebuild_edges(conn):
     conn.execute("DELETE FROM edges WHERE type IN ('temporal', 'entity', 'supersedes')")
     titles, previous, related = {}, {}, defaultdict(list)
@@ -222,6 +285,11 @@ def graph_search(conn, query, top_k=10):
     result = {key: min(1., score) for key, score in seeds.items()}
     obsolete = {row[0] for row in conn.execute(
         f"SELECT src_id FROM edges WHERE dst_id IN ({params}) AND type='supersedes'", keys)}
+    if shadow:
+        obsolete |= {row[0] for row in conn.execute(f"""SELECT old_c.id FROM supersession_links link
+            JOIN chunks old_c ON old_c.mem_id = link.old_mem_id
+            JOIN chunks new_c ON new_c.mem_id = link.new_mem_id
+            WHERE new_c.id IN ({params})""", keys)}
     for left, right, kind, weight in conn.execute(f"""SELECT src_id,dst_id,type,weight FROM edges
             WHERE (src_id IN ({params}) AND type != 'turn_next')
                OR (type NOT IN ('supersedes', 'turn_next') AND dst_id IN ({params}))
@@ -233,6 +301,15 @@ def graph_search(conn, query, top_k=10):
             score = .5 * (seeds.get(left) or seeds[right]) * float(weight)
         if key not in obsolete:
             result[key] = max(result.get(key, 0.), score)
+    if shadow:
+        for old_cid, new_cid in conn.execute(f"""SELECT old_c.id, new_c.id FROM supersession_links link
+                JOIN chunks old_c ON old_c.mem_id = link.old_mem_id
+                JOIN chunks new_c ON new_c.mem_id = link.new_mem_id
+                WHERE old_c.id IN ({params}) AND new_c.status = 'live'
+                  AND new_c.source NOT LIKE 'skills/%'
+                ORDER BY link.id DESC, new_c.id LIMIT 128""", keys):
+            if new_cid not in obsolete:
+                result[new_cid] = max(result.get(new_cid, 0.), seeds[old_cid] + 1.)
     condition = """ AND (mem_id IS NULL OR EXISTS (
         SELECT 1 FROM memories m LEFT JOIN memory_dynamics d ON m.id=d.mem_id
         WHERE m.id=chunks.mem_id AND m.status='live' AND coalesce(d.quarantine_state,'none')='none'))""" if shadow else ""

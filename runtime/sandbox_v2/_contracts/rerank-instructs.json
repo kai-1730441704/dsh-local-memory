@@ -1,0 +1,8 @@
+{
+  "default": "Retrieve memory passages that answer the query or give the applicable rule.",
+  "clue": "Retrieve passages about the same topic, including relevant examples, partial clues and related rules.",
+  "strict_attr": "Answer yes only if the Document directly answers the Query with the exact same person, entity, and specific aspect.",
+  "infer_trait": "Answer yes if the Document reveals tastes, values, habits, or goals of the same person supporting this inference.",
+  "partial_fact": "Answer yes if the Document adds even one item, photo clue, or fact for the Query, even if other items are missing.",
+  "temporal_clue": "Answer yes if the Document dates the queried event, including relative times tied to its header date or event order."
+}

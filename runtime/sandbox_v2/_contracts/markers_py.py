@@ -1,4 +1,5 @@
 """Remove internal prompt lines without joining words across removed envelopes."""
+from functools import lru_cache
 import json
 import re
 from pathlib import Path
@@ -16,6 +17,22 @@ _forward = re.compile(_rules["qqForward"], re.I)
 _label_qq = re.compile(_rules["qqLabel"], re.I)
 _voice = re.compile(_rules["qqVoice"], re.I)
 _placeholder = re.compile(_rules["qqPlaceholder"], re.I)
+TURN_SRC_TAIL = re.compile(_rules["turnSrcTail"])
+TURN_TAG = re.compile(_rules["turnTag"])
+CAPTION_TAG = re.compile(_rules["captionTag"])
+PHOTO_TAG_PREFIX = re.compile(_rules["photoTagPrefix"])
+SPEAKER_PREFIX_GENERIC = re.compile(_rules["speakerPrefixGeneric"])
+_speaker_prefix_template = _rules["speakerPrefixTemplate"]
+
+
+@lru_cache(maxsize=256)
+def speaker_prefix_re(actor):
+    return re.compile(_speaker_prefix_template.replace("{ACTOR}", re.escape(str(actor or "").strip())), re.I)
+
+
+def strip_turn_tail(source):
+    text = str(source or "").strip()
+    return TURN_SRC_TAIL.sub("", text) if text else ""
 
 
 def has_internal_marker(value):

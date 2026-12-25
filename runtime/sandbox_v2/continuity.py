@@ -218,6 +218,7 @@ def fetch_enrichment(conn, *, session_id, kind, zone, max_items, private_mode=Fa
         rows = conn.execute(
             "SELECT d.last_reinforced_session AS session_id,m.id,m.subject,m.body,m.zone,m.retention_tier,d.last_reinforced_at FROM memories m "
             "JOIN memory_dynamics d ON d.mem_id=m.id WHERE m.status='live' AND m.privacy='normal' "
+            "AND coalesce(m.source_kind, '') NOT IN ('derived_facet', 'auto_facet') "
             "AND m.zone IN ('global','work','daily') AND (?='normal' OR m.zone IN ('global',?)) "
             "AND d.quarantine_state='none' AND (d.expires_at IS NULL OR d.expires_at>?) "
             "AND d.last_reinforced_at>? AND d.last_reinforced_at<=? "

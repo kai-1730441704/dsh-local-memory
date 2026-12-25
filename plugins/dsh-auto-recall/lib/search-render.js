@@ -8,6 +8,7 @@ import {
 import { answerWindow, retainedBody } from '../window.js';
 import { withProvenance } from './hot-ranking.js';
 import { formatAttributionStamp, guardContextText, itemTimestampMs } from './injection-format.js';
+import { captionTagPattern, photoTagPattern } from './_shared/markers.js';
 import { estimateTokens, hasExactQwenTokenizer } from './qwen-tokens.js';
 
 const STRIPPED_RENDER_FIELDS = new Set(['elapsedMs', 'privacy', 'zone', 'write_actor']);
@@ -19,7 +20,31 @@ function serializeForModel(value) {
   );
 }
 
-const protectedText = /否|不|没|别|除非|只有|如果|但|条件|更正|截止|\d{4}[-年/]|假设|引用|\b(?:not|no|never|unless|except|only|if|but|correction|updated|hypothetical|quoted)\b|n['’]t\b|\[Photo:/iu;
+const protectedText = new RegExp(
+  `否|不|没|别|除非|只有|如果|但|条件|更正|截止|\\d{4}[-年/]|假设|引用|\\b(?:not|no|never|unless|except|only|if|but|correction|updated|hypothetical|quoted)\\b|n['’]t\\b|${photoTagPattern()}`,
+  'iu',
+);
+const protectedCaptionTag = new RegExp(captionTagPattern(), 'u');
+
+function hasProtectedText(text) {
+  return protectedText.test(text) || protectedCaptionTag.test(text);
+}
+
+function clipsProtectedTagSpan(original, rawStart, rawEnd) {
+  const photoRe = new RegExp(photoTagPattern(), 'giu');
+  for (const m of original.matchAll(photoRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (start < rawStart || end > rawEnd) return true;
+  }
+  const captionRe = new RegExp(captionTagPattern(), 'gu');
+  for (const m of original.matchAll(captionRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    if (start < rawStart || end > rawEnd) return true;
+  }
+  return false;
+}
 
 function compactWithMap(text) {
   let compact = '';
@@ -37,9 +62,10 @@ function safeOmission(_item, original, map, fragmentLen, offset) {
   if (offset < 0 || fragmentLen <= 0 || offset + fragmentLen > map.length) return false;
   const rawStart = map[offset];
   const rawEnd = map[offset + fragmentLen - 1] + 1;
+  if (clipsProtectedTagSpan(original, rawStart, rawEnd)) return false;
   const before = original.slice(0, rawStart);
   const after = original.slice(rawEnd);
-  return !protectedText.test(before) && !protectedText.test(after);
+  return !hasProtectedText(before) && !hasProtectedText(after);
 }
 
 function isPinnedCorrection(meta, entry) {

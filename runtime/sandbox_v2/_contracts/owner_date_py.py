@@ -13,12 +13,15 @@ if not _path.is_file():  # In tooling the data lives two levels above shared/dom
     _path = _path.parents[2] / "contracts" / _path.name
 _calendar = json.loads(_path.read_text(encoding="utf-8"))
 _days = _calendar["relativeDays"]
+RELATIVE_DAYS_ZH = dict(_days)
+RELATIVE_DAYS_EN = dict(_calendar.get("relativeDaysEn", {}))
 _relative = re.compile("|".join(sorted(_days, key=len, reverse=True)))
 _date_in_text = re.compile(_calendar["calendarDate"])
 _iso = re.compile(_calendar["iso"], re.I)
 _numeric = re.compile(_calendar["numeric"])
 _offset = re.compile(_calendar["offset"], re.I)
 _anchored = re.compile(_calendar["existingAnchor"])
+EXISTING_ANCHOR = _anchored
 
 
 @lru_cache(maxsize=32)

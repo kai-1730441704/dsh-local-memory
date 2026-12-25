@@ -1419,3 +1419,265 @@ test('dsh-auto-recall: Phase 2A hotfixes (P0-3 active/paraphrase veto, P0-5 cros
   assert.match(locomoPrevInferred.text, /\n  ‹Caroline: Hello!/u);
   assert.doesNotMatch(locomoPrevInferred.text, /‹Caroline:.*Caroline:/u);
 });
+
+test('dsh-auto-recall: Wave 0 latent bug fixes and mirrored contract parity', async () => {
+  const evidence = await importFile(path.join(AUTO_RECALL_DIR, 'evidence.js'));
+  const { createPrivacy } = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'privacy.js'));
+  const credentials = await importFile(path.join(AUTO_RECALL_DIR, 'lib', '_shared', 'credentials.js'));
+  const ownerDateMod = await importFile(path.join(AUTO_RECALL_DIR, 'lib', '_shared', 'owner-date.js'));
+  const markers = await importFile(path.join(AUTO_RECALL_DIR, 'lib', '_shared', 'markers.js'));
+  const render = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'search-render.js'));
+  const format = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'injection-format.js'));
+
+  // 1. evidence.js actor strip: ASCII actor "Al" preserves "always"/"also" while stripping standalone "Al"/"Al's"/"Al’s".
+  const actorQuery = "What does Al always also keep in Al's locker and Al’s bag?";
+  const stripped = evidence.stripActorMentions(actorQuery, ['Al']);
+  assert.match(stripped, /\balways\b/u);
+  assert.match(stripped, /\balso\b/u);
+  assert.doesNotMatch(stripped, /(?<![A-Za-z0-9_])Al(?:'s|’s)?(?![A-Za-z0-9_])/iu);
+  assert.equal(evidence.stripActorMentions('小明周末去公园看展', ['小明']).trim(), '周末去公园看展');
+
+  // Also verify gradeRecallItems with queried_actors: ['Al'] preserves non-actor words containing "al" (e.g. "always"/"also").
+  const alItem = {
+    id: 'chunk:al-always',
+    mem_id: 801,
+    subject: 'Habits',
+    heading: 'Session 1',
+    text: 'Al always keeps green tea and also packs almonds for hiking.',
+    retrieval_rank: 1,
+    routes: ['vector', 'fts'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.72,
+      cos: 0.64,
+      fts: 0.45,
+      rr_evidence: {
+        best: 0.72,
+        best_other_source: 0.60,
+        vetoed_count: 1,
+        vetoed_best_rr: 0.55,
+        queried_actors: ['Al'],
+        predicate_cov: 0.60,
+      },
+    },
+  };
+  const alGraded = evidence.gradeRecallItems(
+    [alItem],
+    'What does Al always also bring?',
+    'What does Al always also bring?',
+    { intent: 3 },
+  );
+  assert.equal(alGraded.items.length, 1);
+  assert.equal(alGraded.items[0].tier, 'A');
+
+  // Verify topicQuery inside gradeRecallItems -> structuredSupport does not corrupt words containing the actor substring.
+  const structuredBoundaryItem = {
+    id: 'chunk:or-port',
+    mem_id: 802,
+    subject: '配电柜',
+    heading_full: '机房 > 配电柜',
+    text: '柜内负载占比 > 80%',
+    retrieval_rank: 1,
+    routes: ['vector'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.70,
+      cos: 0.56,
+      fts: 0.0,
+      rr_evidence: {
+        best: 0.70,
+        best_other_source: 0.65,
+        vetoed_count: 1,
+        vetoed_best_rr: 0.55,
+        queried_actors: ['Or'],
+        predicate_cov: 0.40,
+      },
+    },
+  };
+  const structuredBoundaryGraded = evidence.gradeRecallItems(
+    [structuredBoundaryItem],
+    'Or 的 柜内负载 port 限值？',
+    'Or 的 柜内负载 port 限值？',
+    { intent: 3 },
+  );
+  assert.equal(structuredBoundaryGraded.items.length, 1);
+  assert.equal(structuredBoundaryGraded.items[0].tier, 'A');
+
+  // 2. privacy.js filterAllowedRecallItems drops item.zone === 'work' when exposure.suppressWork === true.
+  const privacy = createPrivacy({
+    ctx: {},
+    runtimeConfig: { privateKeywords: [] },
+    isV2: () => true,
+  });
+  const workAndDaily = [
+    {
+      id: 'chunk:work-1',
+      mem_id: 810,
+      status: 'live',
+      privacy: 'normal',
+      zone: 'work',
+      source: 'work/notes/D1:1',
+      text: 'Quarterly sprint release checklist.',
+    },
+    {
+      id: 'chunk:daily-1',
+      mem_id: 811,
+      status: 'live',
+      privacy: 'normal',
+      zone: 'daily',
+      source: 'daily/chat/D1:1',
+      text: 'Went to the botanical garden on Sunday.',
+    },
+  ];
+  const suppressedWork = privacy.filterAllowedRecallItems(workAndDaily, false, { suppressWork: true });
+  assert.deepEqual(suppressedWork.map((it) => it.id), ['chunk:daily-1']);
+  const allowedWork = privacy.filterAllowedRecallItems(workAndDaily, false, { suppressWork: false });
+  assert.deepEqual(allowedWork.map((it) => it.id), ['chunk:work-1', 'chunk:daily-1']);
+
+  // 3. credentials.js containsCredential detects Google AIza keys cleanly with boundary enforcement.
+  const syntheticGoogleKey = 'AIza' + 'SyB9kLmN2pQrStUvWxYz0123456789';
+  assert.equal(credentials.containsCredential(`maps key ${syntheticGoogleKey}`), true);
+  assert.equal(credentials.containsCredential(`prefix${syntheticGoogleKey}`), false);
+  assert.equal(credentials.containsCredential('AIzaShort123'), false);
+
+  // 4. Byte-identical contract parity across runtime, dsh-auto-recall, and dsh-continuity.
+  const runtimeContracts = path.join(REPO_ROOT, 'runtime', 'sandbox_v2', '_contracts');
+  const autoRecallContracts = path.join(AUTO_RECALL_DIR, 'lib', '_contracts');
+  const continuityContracts = path.join(REPO_ROOT, 'plugins', 'dsh-continuity', 'src', '_contracts');
+  for (const name of ['credentials.json', 'owner-date.json', 'markers.json']) {
+    const canonical = fs.readFileSync(path.join(runtimeContracts, name));
+    const autoCopy = fs.readFileSync(path.join(autoRecallContracts, name));
+    assert.deepEqual(autoCopy, canonical, `auto-recall contract drift: ${name}`);
+    const contPath = path.join(continuityContracts, name);
+    if (name !== 'markers.json' || fs.existsSync(contPath)) {
+      const contCopy = fs.readFileSync(contPath);
+      assert.deepEqual(contCopy, canonical, `continuity contract drift: ${name}`);
+    }
+  }
+
+  // 5. owner-date.js anchorRelativeDays anchors Chinese 今日/明日/大后天 and does NOT anchor English "yesterday".
+  assert.deepEqual(
+    ownerDateMod.anchorRelativeDays('今日开会', '2026-06-10', 'UTC'),
+    { text: '今日(06-10)开会', targetDate: '2026-06-10' },
+  );
+  assert.deepEqual(
+    ownerDateMod.anchorRelativeDays('明日出发', '2026-06-10', 'UTC'),
+    { text: '明日(06-11)出发', targetDate: '2026-06-11' },
+  );
+  assert.deepEqual(
+    ownerDateMod.anchorRelativeDays('大后天答辩', '2026-06-10', 'UTC'),
+    { text: '大后天(06-13)答辩', targetDate: '2026-06-13' },
+  );
+  assert.deepEqual(
+    ownerDateMod.anchorRelativeDays('We met yesterday at noon.', '2026-06-10', 'UTC'),
+    { text: 'We met yesterday at noon.', targetDate: null },
+  );
+  assert.deepEqual(
+    ownerDateMod.anchorRelativeDays('今日(2026-06-10)开会', '2026-06-10', 'UTC'),
+    { text: '今日(2026-06-10)开会', targetDate: '2026-06-10' },
+  );
+
+  // 6. markers.js SSOT helpers & search-render captionTag protection + zero exported /g or /y RegExps.
+  assert.equal(markers.stripTurnTail('locomo/conv_00/s01/D1:2'), 'locomo/conv_00/s01');
+  assert.deepEqual(
+    markers.extractPhotoTags('Intro [Photo: celadon mug] and [Image: ceramic studio kiln shelf]'),
+    ['[Photo: celadon mug]', '[Image: ceramic studio kiln shelf]'],
+  );
+  assert.deepEqual(markers.extractPhotoTags('[note: remember to buy milk]'), []);
+  assert.deepEqual(markers.extractPhotoTags('[Photo: beach sunset]'), ['[Photo: beach sunset]']);
+  assert.deepEqual(markers.extractPhotoTags('[photo: beach sunset]'), ['[photo: beach sunset]']);
+  assert.deepEqual(markers.extractPhotoTags('[Image: mountain lake]'), ['[Image: mountain lake]']);
+  assert.equal(markers.stripSpeakerPrefix('[D1:2] (8 May, 2023) Caroline: Hello!', 'Caroline'), 'Hello!');
+  assert.equal(markers.stripSpeakerPrefix('[D1:2] (8 May, 2023) Caroline: Hello!'), 'Hello!');
+  assert.equal(markers.stripSpeakerPrefix('(昨天) 小明: 买了咖啡', '小明'), '买了咖啡');
+  assert.equal(markers.stripSpeakerPrefix('(May) Alice: Hello!', 'Alice'), 'Hello!');
+  assert.equal(markers.stripSpeakerPrefix('[2023-05-08] Alice: Hello!', 'Alice'), 'Hello!');
+  assert.equal(markers.stripSpeakerPrefix('(May) Alice: Hello!'), 'Hello!');
+  assert.equal(markers.stripSpeakerPrefix('[2023-05-08] Alice: Hello!'), 'Hello!');
+  assert.equal(markers.stripSpeakerPrefix('https://example.com/a'), 'https://example.com/a');
+  const winSamplePath = 'C:/' + 'Users/test/file.txt';
+  assert.equal(markers.stripSpeakerPrefix(winSamplePath), winSamplePath);
+  assert.equal(markers.stripSpeakerPrefix('mailto:alice@example.com'), 'mailto:alice@example.com');
+  assert.equal(markers.stripSpeakerPrefix('error:timeout happened'), 'error:timeout happened');
+  assert.equal(typeof markers.photoTagPattern(), 'string');
+  assert.equal(typeof markers.captionTagPattern(), 'string');
+  for (const mod of [markers, evidence, render]) {
+    for (const [key, val] of Object.entries(mod)) {
+      if (val instanceof RegExp) {
+        assert.equal(val.global, false, `Exported RegExp ${key} must not have /g`);
+        assert.equal(val.sticky, false, `Exported RegExp ${key} must not have /y`);
+      }
+    }
+  }
+  const captionFiller = Array.from({ length: 24 }, (_, i) => `Detail sentence ${i + 1} talks about ceramic clay texture in the studio.`).join(' ');
+  const captionRes = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-caption',
+    evidence: [
+      { id: 'cap:1', text: `Caroline likes pottery at the studio. ${captionFiller} [Image: handcrafted stoneware bowl on table]`, rank: 1, tier: 'A', excerpt: false },
+      { id: 'cap:2', text: 'Caroline likes pottery and paints bowls on weekends.', rank: 2, tier: 'A', excerpt: false },
+    ],
+  }, true, { currentTerms: ['pottery'] });
+  assert.deepEqual(captionRes.survivingIds, ['cap:2']);
+
+  // Lowercase [note: ...] is NOT treated as a protected captionTag, so trimming succeeds cleanly.
+  const lowercaseNoteRes = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-lowercase-note',
+    evidence: [
+      { id: 'note:1', text: `Caroline likes pottery at the studio. ${captionFiller} [note: remember to buy milk]`, rank: 1, tier: 'A', excerpt: false },
+    ],
+  }, true, { currentTerms: ['pottery'] });
+  assert.deepEqual(lowercaseNoteRes.survivingIds, ['note:1']);
+  assert.equal(lowercaseNoteRes.value.evidence[0].excerpt, true);
+
+  // P1-4: Multi-sentence [Photo: ...] caption tags must NEVER be sliced in half by safeOmission.
+  const multiSentencePhoto = `Caroline visited the studio. ${captionFiller} [Photo: a blue glazed stoneware mug. Resting on a wooden kiln shelf in morning light]`;
+  const slicedPhotoRes = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-sliced-photo',
+    evidence: [
+      { id: 'slice:1', text: multiSentencePhoto, rank: 1, tier: 'A', excerpt: false },
+      { id: 'slice:2', text: 'Caroline likes stoneware mugs.', rank: 2, tier: 'A', excerpt: false },
+    ],
+  }, true, { currentTerms: ['stoneware', 'kiln'] });
+  for (const ev of slicedPhotoRes.value.evidence || []) {
+    if (ev.text.includes('[Photo:') || ev.text.includes('morning light]')) {
+      assert.match(ev.text, /\[Photo:[^\]]+\]/u, 'Photo tag must never be truncated in half');
+      assert.ok(ev.text.includes('blue glazed stoneware mug') && ev.text.includes('morning light]'));
+    }
+  }
+
+  // P2-1: Chinese prev-turn speaker extraction with full-width colon & optional bracket prefix.
+  const zhPrevFmt = format.formatBoundedInjection(
+    [
+      {
+        id: 'chunk:zh-prev-1',
+        mem_id: 950,
+        kind: 'episode',
+        subject: '植物园',
+        text: '我们约好周六去植物园拍照。',
+        tier: 'A',
+        zone: 'daily',
+        privacy: 'normal',
+        observed_at: '2026-06-08T10:00:00Z',
+        sibling_context: [
+          { role: 'prev', text: '[D1:1] (昨天) 小明：你周末想去哪里玩？', zone: 'daily', privacy: 'normal' },
+        ],
+        parts: { rr: 0.90, cos: 0.82, c1: true },
+      },
+    ],
+    {
+      maxTokens: 500,
+      plan: { mode: 'active', intent: 3 },
+      currentQuestion: '周末植物园怎么安排的？',
+      zone: 'Asia/Shanghai',
+    },
+  );
+  assert.match(zhPrevFmt.text, /\n  ‹小明: 你周末想去哪里玩？/u);
+  assert.doesNotMatch(zhPrevFmt.text, /‹小明:.*小明：/u);
+});

@@ -19,6 +19,16 @@ from quantities import quantities as extract_quantities
 
 from .model_supervisor import BACKEND
 from . import database_core, retrieval_index as shadow, c1
+from ._contracts import markers_py
+from .c1_query import (
+    HARD_ACTOR_CONFLICTS,
+    _EN_ACTOR_STOP,
+    _ZH_ACTOR_STOP,
+    _contrastive_probes,
+    classify_actor,
+    queried_actors,
+    route_embed_mode,
+)
 from .dynamics_engine import retention_strength
 from .core import db as core_db, security, text as core_text
 from .privacy_guard import epoch, forgotten
@@ -62,7 +72,7 @@ _BODY_ACTOR_ZH = re.compile(
     r"((?:小|老|阿)[\u4e00-\u9fff]{1,2})\s*[：:]\s*\S"
 )
 _HEAD_ACTOR_EN = re.compile(
-    r"^([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)\s*(?:\([^)]*(?:\d{4}|am|pm)[^)]*\)|\[D\d+:\d+\])"
+    rf"^([A-Z][a-z]{{1,20}}(?:\s+[A-Z][a-z]{{1,20}})?)\s*(?:\([^)]*(?:\d{{4}}|am|pm)[^)]*\)|{markers_py.TURN_TAG.pattern})"
 )
 _ASCII_VER_RE = re.compile(r"(?<!\d)\d+(?:\.\d+){2,}(?!\d)")
 _ASCII_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
@@ -110,54 +120,6 @@ _QUERY_INSTRUCTS = {
     "multi_hop": "Given a multi-part question, retrieve all relevant memories, events, or items that together provide complete evidence",
     "temporal": "Given a time-related question, retrieve memories with event dates, schedules, durations, or relative time clues",
 }
-_CONTRASTIVE_INTERROGATIVE_RE = re.compile(
-    r"(?:[?？]$|^\s*(?:would|does|did|do|is|was|are|were|can|could|should|will|which|what|who|compare|between)\b|"
-    r"\b(?:vs\.?|versus)\b|还是|对比|比较)",
-    re.I,
-)
-_CONTRASTIVE_SPLIT_RE = re.compile(r"\s+(?:or|vs\.?|versus)\s+", re.I)
-
-
-def route_embed_mode(query, purpose):
-    if purpose != "active":
-        return "auto"
-    q = query or ""
-    if c1._TEMPORAL_ROUTE_RE.search(q):
-        return "temporal"
-    if c1._INFER_ROUTE_RE.search(q):
-        return "open_domain"
-    if c1.MULTI_CUE_RE.search(q) or c1._PARTIAL_ROUTE_RE.search(q):
-        return "multi_hop"
-    return "active"
-
-
-def _contrastive_probes(query):
-    """Detect interrogative or/vs/versus with >=2 tokens/side; return <=2 contrastive probes."""
-    q = (query or "").strip()
-    if len(q) < 12 or len(q) > 300 or not _CONTRASTIVE_INTERROGATIVE_RE.search(q):
-        return ()
-    body = re.sub(r"[?？!.。\s]+$", "", q).strip()
-    parts = _CONTRASTIVE_SPLIT_RE.split(body)
-    if len(parts) != 2:
-        return ()
-    left, right = parts[0].strip(), parts[1].strip()
-    # Skip if separator was inside quotes.
-    if left.count('"') % 2 or right.count('"') % 2:
-        return ()
-    left_words = re.findall(r"[A-Za-z0-9_'-]+|[\u3400-\u9fff]", left)
-    right_words = re.findall(r"[A-Za-z0-9_'-]+|[\u3400-\u9fff]", right)
-    if len(left_words) < 2 or len(right_words) < 2:
-        return ()
-    lw_raw = left.split()
-    rw_raw = right.split()
-    p1 = left
-    if len(lw_raw) > len(rw_raw) and len(rw_raw) >= 2:
-        stem = lw_raw[:-len(rw_raw)]
-        p2 = (" ".join(stem) + " " + right).strip()
-    else:
-        p2 = right
-    probes = tuple(dict.fromkeys(p for p in (p1, p2) if p and p != body))
-    return probes[:2]
 
 
 def _parse_timestamp(value):
@@ -201,9 +163,9 @@ def _valid_actor_label(value):
     if (
         low in _NON_ACTOR_LABELS
         or first in _NON_ACTOR_LABELS
-        or low in c1._EN_ACTOR_STOP
-        or first in c1._EN_ACTOR_STOP
-        or clean in c1._ZH_ACTOR_STOP
+        or low in _EN_ACTOR_STOP
+        or first in _EN_ACTOR_STOP
+        or clean in _ZH_ACTOR_STOP
     ):
         return None
     return clean
@@ -853,7 +815,7 @@ def turn_exposure_fields(row):
     return dict(
         privacy=effective_privacy(r),
         zone=effective_zone(r),
-        source_group=c1._source_group({"source": source}),
+        source_group=markers_py.strip_turn_tail(source),
     )
 
 
@@ -1100,7 +1062,7 @@ def _shape_recall(conn, picked, metadata, *, query="", ctx, live, patterns, purp
     level = metadata["level"]
     if metadata.get("prewarm_rerank_hit"):
         metadata["rerank_ms"] = 0.0
-    q_actors = c1.queried_actors(query)
+    q_actors = queried_actors(query)
     allow_private = ctx.get("allow_private") is True
     for rank, item in enumerate(picked, 1):
         raw_text = item.pop("_raw_text", item["text"])
@@ -1109,8 +1071,8 @@ def _shape_recall(conn, picked, metadata, *, query="", ctx, live, patterns, purp
         item.pop("_digit_conflict", None)
         am = item.pop("actor_match", None)
         if am is None:
-            am = c1.classify_actor(q_actors, actor, raw_text)
-        actor_mismatch = bool(item.pop("actor_mismatch", am in c1.HARD_ACTOR_CONFLICTS))
+            am = classify_actor(q_actors, actor, raw_text)
+        actor_mismatch = bool(item.pop("actor_mismatch", am in HARD_ACTOR_CONFLICTS))
         speaker = _format_speaker(actor, item.get("write_actor"),
                                   privacy=item.get("privacy"), allow_private=allow_private)
         provenance = _infer_provenance(raw_text, item.get("write_actor"), mem_source_kind)

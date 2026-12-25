@@ -6,7 +6,7 @@ import time
 from collections import defaultdict, Counter
 
 from . import privacy_guard as privacy, retrieval_index as shadow, schema
-from .core import governance as core_gov, ingest, io as core_io, text as core_text
+from .core import db as core_db, governance as core_gov, ingest, io as core_io, text as core_text
 from .sandbox_guard import check_connection, allowed_path, cache_dir
 
 
@@ -216,14 +216,7 @@ def _erase(c, t, counts):
         c.execute("UPDATE chunks SET parent_id=NULL WHERE parent_id=?", (cid,))
         if generated:
             delete("exp_generated", "chunk_id=?", cid)
-        c.execute(
-            "INSERT INTO vector_dirty(chunk_id,backend,reason,updated_at) "
-            "SELECT e.dst_id, ?, 'turn_next', unixepoch() FROM edges e "
-            "JOIN chunks ch ON ch.id=e.dst_id "
-            "WHERE e.src_id=? AND e.type='turn_next' AND e.dst_id<>? AND ch.status='live' "
-            "ON CONFLICT DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at",
-            (shadow.CTX, cid, cid),
-        )
+        core_db.mark_turn_next_dirty(c, (cid,), ctx_backend=shadow.CTX, include_dependencies=True)
         delete(
             "retrieval_dependencies",
             "(source_kind='turn_lead' AND source_id=?) OR (target_kind='ctx_lead' AND target_id=?)",

@@ -15,5 +15,11 @@
   "qqForward": "<(/?)forward_content\\s*>",
   "qqLabel": "\\[(?:(?:QQ\\s*)?语音转写|QQ\\s*(?:图片|文件|合并转发|image|file|record|forward|消息|GAP_UNVERIFIED)|对方撤回了|对方拍了拍你)[^\\]\\r\\n]*\\]",
   "qqVoice": "^\\[(?:QQ\\s*)?语音转写\\s*[:：]\\s*",
-  "malformedQuoteMaxUnits": 500
+  "malformedQuoteMaxUnits": 500,
+  "turnSrcTail": "/D\\d+:\\d+$",
+  "turnTag": "\\[D\\d+:\\d+\\]",
+  "captionTag": "\\[[A-Z][A-Za-z0-9 _-]{1,20}:\\s*[^\\]\\r\\n]{8,}\\]",
+  "photoTagPrefix": "\\[Photo:[^\\r\\n\\]]+\\]",
+  "speakerPrefixTemplate": "^\\s*(?:\\[[^\\]\\r\\n]{1,24}\\]\\s*)?(?:\\([^)\\r\\n]{1,48}\\)\\s*)?{ACTOR}\\s*[:：]\\s*",
+  "speakerPrefixGeneric": "^\\s*(?:\\[[^\\]\\r\\n]{1,24}\\]\\s*)?(?:\\([^)\\r\\n]{1,48}\\)\\s*)?[A-Za-z][A-Za-z0-9 _-]{1,30}(?:\\s*：\\s*|:\\s+)"
 }

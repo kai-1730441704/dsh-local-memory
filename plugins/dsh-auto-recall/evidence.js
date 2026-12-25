@@ -195,6 +195,22 @@ function resolveRrEvidence(item) {
   return topEv && typeof topEv === 'object' ? topEv : undefined;
 }
 
+const ASCII_ACTOR_NAME = /^[A-Za-z0-9_ -]+$/u;
+
+export function stripActorMentions(text, actors = []) {
+  let out = String(text ?? '');
+  for (const raw of actors) {
+    const actor = String(raw ?? '').trim();
+    if (!actor) continue;
+    const escaped = actor.replace(/[.*+?^$()|[\]\\]/gu, '\\$&');
+    const re = ASCII_ACTOR_NAME.test(actor)
+      ? new RegExp(`(?<![A-Za-z0-9_])${escaped}(?:'s|’s)?(?![A-Za-z0-9_])`, 'giu')
+      : new RegExp(escaped, 'gu');
+    out = out.replace(re, ' ');
+  }
+  return out;
+}
+
 function buildQueriedActorFilter(rrEv) {
   const list = Array.isArray(rrEv?.queried_actors) ? rrEv.queried_actors : [];
   if (!list.length) return null;
@@ -347,13 +363,9 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
     const numericMatch = numeric.some(s=>new RegExp('(?<![a-z0-9_.-])'+s.replace('.','[.]')+'(?![a-z0-9_-]|[.]\\d)','u').test(boundaryText));
     const explicitTopic = pool && (quoted.some(term=>bounded(boundaryText,term)) || numericMatch);
     const topicExplicit = pool && (topicQuoted.some(term=>bounded(boundaryText,term)) || numericMatch);
-    let topicQuery = currentQuery;
-    if (actorFilter) {
-      for (const actor of actorFilter.rawActors) {
-        const escaped = actor.replace(/[.*+?^$()|[\]\\]/gu, '\\$&');
-        topicQuery = topicQuery.replace(new RegExp(escaped, 'giu'), ' ');
-      }
-    }
+    const topicQuery = actorFilter
+      ? stripActorMentions(currentQuery, actorFilter.rawActors)
+      : currentQuery;
     const pairSupport = pool && [...normalizeEvidence(currentQuery).matchAll(/(?=([\p{Script=Han}]{2}))/gu)]
       .some(([,p])=>!GENERIC_TITLE_TERMS.has(p) && !(actorFilter && actorFilter.isActorTerm(p)) &&
         !/什么|怎么|多少|哪个|那[个天]|这个|之前|我们|的是|记得|现在|时候|可以|没有|不是|为什么|什么|那个|一下|说的|为什|么样|还是|怎么|好的|就是|觉得|这样|那样/u.test(p)

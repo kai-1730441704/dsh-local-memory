@@ -404,5 +404,5 @@ def project_supersessions(conn, old_id=None):
             JOIN memories current ON current.id = fresh.mem_id
             LEFT JOIN memory_dynamics state ON state.mem_id = current.id
             WHERE (? IS NULL OR link.old_mem_id = ?) AND current.status = 'live'
-              AND fresh.status = 'live' AND fresh.source NOT LIKE 'skills/%'
+              AND old.status = 'live' AND fresh.status = 'live' AND fresh.source NOT LIKE 'skills/%'
               AND coalesce(state.quarantine_state, 'none') = 'none'""", (old_id, old_id))

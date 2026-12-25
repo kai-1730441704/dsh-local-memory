@@ -219,26 +219,7 @@ def sync_clean_fts_incremental(conn):
                 conn.execute("INSERT OR REPLACE INTO retrieval_features VALUES(?,?,?,?,?,?,?,?)",feature)
                 conn.execute("INSERT INTO clean_fts(rowid,body,title,keywords) VALUES(?,?,?,?)",
                              (cid,*(" ".join(_tokens(t)) for t in (feature[3],feature[2],feature[4]))))
-            downstream = {
-                r[0] for r in conn.execute(
-                    "SELECT dst_id FROM edges WHERE src_id=? AND type='turn_next' AND dst_id<>?",
-                    (cid, cid),
-                )
-            }
-            for (tid,) in conn.execute(
-                "SELECT target_id FROM retrieval_dependencies "
-                "WHERE source_kind='turn_lead' AND source_id=? AND target_kind='ctx_lead'",
-                (str(cid),),
-            ):
-                if str(tid).isdigit() and int(tid) != cid:
-                    downstream.add(int(tid))
-            for dst_id in downstream:
-                conn.execute(
-                    "INSERT INTO vector_dirty(chunk_id,backend,reason,updated_at) "
-                    "SELECT id,?,'turn_next',unixepoch() FROM chunks WHERE id=? AND status='live' "
-                    "ON CONFLICT DO UPDATE SET reason=excluded.reason,updated_at=excluded.updated_at",
-                    (CTX, dst_id),
-                )
+            core_db.mark_turn_next_dirty(conn, (cid,), ctx_backend=CTX, include_dependencies=True)
             conn.execute("DELETE FROM cfts_dirty WHERE chunk_id=?", (cid,))
     return len(ids)
 
@@ -297,12 +278,27 @@ def vector_text(row, backend, conn=None):
     return "\n".join(filter(None,(row["ctx_label"],row["title_clean"],lead,row["body_clean"])))
 
 
-def sync_vectors_incremental(conn, embedder, *, limit=None, allowed=lambda: True, lock=None):
+def _embed_many(embedder, texts):
+    fn = (
+        getattr(embedder, "embed_batch", None)
+        or getattr(embedder, "embed_texts", None)
+        or getattr(embedder, "embed", None)
+    )
+    if not callable(fn):
+        raise ValueError("embedder missing embed method")
+    vecs = fn(texts)
+    if len(vecs) != len(texts):
+        raise ValueError("bad shadow embedding batch")
+    return vecs
+
+
+def sync_vectors_incremental(conn, embedder, limit=None, *, allowed=lambda: True, lock=None, batch_size=1):
     from . import retrieval
     if getattr(embedder,"name",CTX) in ("local-0.6b","local-4b"):
         raise ValueError("legacy embeddings are incompatible")
     if conn.in_transaction:
         raise ValueError("commit before inference")
+    eff_batch = max(1, int(batch_size or 1))
     guard = lock or nullcontext()
     with guard:
         sync_clean_fts_incremental(conn)
@@ -314,34 +310,100 @@ def sync_vectors_incremental(conn, embedder, *, limit=None, allowed=lambda: True
             AND NOT EXISTS(SELECT 1 FROM vector_exclusions e WHERE e.chunk_id=d.chunk_id)
             ORDER BY d.chunk_id DESC,d.backend LIMIT ?""", (*BACKENDS, -1 if limit is None else limit)).fetchall()
     written = []
-    for job in jobs:
-        cid, be = job["chunk_id"],job["backend"]
-        with guard:
-            text = vector_text(job,be,conn)
-        digest = _hash(text)
-        vector = None
-        if digest != job["input_hash"] or not job["dim"]:
+
+    def _validate_vec(raw_vec):
+        vec = np.asarray(raw_vec, dtype="<f4")
+        if vec.ndim != 1 or not np.isfinite(vec).all() or not np.linalg.norm(vec):
+            raise ValueError("bad shadow embedding")
+        return vec
+
+    def _embed_single(text):
+        embed_fn = getattr(embedder, "embed", None)
+        if callable(embed_fn):
+            raw_vecs = embed_fn([text])
+            if len(raw_vecs) != 1:
+                raise ValueError("bad shadow embedding batch")
+            return _validate_vec(raw_vecs[0])
+        return _validate_vec(_embed_many(embedder, [text])[0])
+
+    def _flush_items(items):
+        if not items:
+            return True
+        need_items = [item for item in items if item["need_embed"]]
+        keep_items = items
+        vectors = []
+        stopped = False
+        if need_items:
             if not allowed():
-                break
-            # Single-document batches make incremental and full inference identical.
-            vector = np.asarray(embedder.embed([text])[0], dtype="<f4")
-            if vector.ndim != 1 or not np.isfinite(vector).all() or not np.linalg.norm(vector):
-                raise ValueError("bad shadow embedding")
+                return False
+            texts = [item["text"] for item in need_items]
+            # Single-document batches make incremental and full inference identical when batch_size == 1.
+            if eff_batch == 1:
+                vectors = [_embed_single(texts[0])]
+            else:
+                try:
+                    raw_vecs = _embed_many(embedder, texts)
+                    vectors = [_validate_vec(raw_vec) for raw_vec in raw_vecs]
+                except core_text.BackendUnavailable:
+                    if len(need_items) <= 1:
+                        raise
+                    keep_items = []
+                    vectors = []
+                    for item in items:
+                        if not item["need_embed"]:
+                            keep_items.append(item)
+                            continue
+                        if not allowed():
+                            stopped = True
+                            break
+                        vectors.append(_embed_single(item["text"]))
+                        keep_items.append(item)
+        if not keep_items:
+            return not stopped
+        vec_iter = iter(vectors)
         with guard, transaction(conn):
-            if not conn.execute("""SELECT 1 FROM retrieval_features f JOIN vector_dirty d USING(chunk_id)
-                    WHERE f.chunk_id=? AND d.backend=? AND f.content_hash=?
-                    AND NOT EXISTS(SELECT 1 FROM cfts_dirty WHERE chunk_id=f.chunk_id)""",
-                    (cid,be,job["content_hash"])).fetchone():
-                continue
-            if be==CTX and len(job["body_clean"])<220 and text != vector_text(job,be,conn):
-                continue
-            if vector is not None:
-                retrieval.clear_prewarm_cache()
-                core_db.put_vector(conn,cid,be,vector)
-                written.append((cid,be,job["mem_id"]))
-            conn.execute("INSERT OR REPLACE INTO vector_inputs VALUES(?,?,?,?,?)",
-                         (cid,be,digest,digest if be==CTX else "",job["updated_at"]))
-            conn.execute("DELETE FROM vector_dirty WHERE chunk_id=? AND backend=?", (cid,be))
+            cleared = False
+            for item in keep_items:
+                job = item["job"]
+                cid, be = job["chunk_id"], job["backend"]
+                vector = next(vec_iter) if item["need_embed"] else None
+                if not conn.execute("""SELECT 1 FROM retrieval_features f JOIN vector_dirty d USING(chunk_id)
+                        WHERE f.chunk_id=? AND d.backend=? AND f.content_hash=?
+                        AND NOT EXISTS(SELECT 1 FROM cfts_dirty WHERE chunk_id=f.chunk_id)""",
+                        (cid, be, job["content_hash"])).fetchone():
+                    continue
+                if be == CTX and len(job["body_clean"]) < 220 and item["text"] != vector_text(job, be, conn):
+                    continue
+                if vector is not None:
+                    if not cleared:
+                        retrieval.clear_prewarm_cache()
+                        cleared = True
+                    core_db.put_vector(conn, cid, be, vector)
+                    written.append((cid, be, job["mem_id"]))
+                conn.execute("INSERT OR REPLACE INTO vector_inputs VALUES(?,?,?,?,?)",
+                             (cid, be, item["digest"], item["digest"] if be == CTX else "", job["updated_at"]))
+                conn.execute("DELETE FROM vector_dirty WHERE chunk_id=? AND backend=?", (cid, be))
+        return not stopped
+
+    pending = []
+    for job in jobs:
+        cid, be = job["chunk_id"], job["backend"]
+        with guard:
+            text = vector_text(job, be, conn)
+        digest = _hash(text)
+        need = digest != job["input_hash"] or not job["dim"]
+        entry = {"job": job, "text": text, "digest": digest, "need_embed": need}
+        if not need:
+            _flush_items([entry])
+            continue
+        pending.append(entry)
+        if len(pending) >= eff_batch:
+            if not _flush_items(pending):
+                pending.clear()
+                break
+            pending.clear()
+    if pending:
+        _flush_items(pending)
     return written
 
 

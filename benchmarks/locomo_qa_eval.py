@@ -1,41 +1,55 @@
 #!/usr/bin/env python3
-"""Stdlib-only LoCoMo end-to-end QA evaluator (Token-F1/EM + OpenAI-compatible Reader & Judge).
+"""LoCoMo end-to-end QA evaluator (Token-F1/EM + OpenAI-compatible Reader & Judge).
 
 Implements:
 - Official Snap Research LoCoMo Token-F1 & Exact Match (NFKC, lowercase, punctuation &
-  {a, an, the, and} stripping, PorterStemmer when nltk is installed or a documented stdlib
-  suffix normalizer, Counter F1, and Cat 1 comma-split multi-answer max-match).
-- OpenAI-compatible HTTP client via urllib.request only (zero third-party deps).
+  {a, an, the, and} stripping, lazy nltk.stem.PorterStemmer primary stemmer with explicit
+  --allow-stdlib-stem approximate fallback, Counter F1, and Cat 1 comma-split max-match).
+- OpenAI-compatible HTTP client via lazy persistent httpx.Client (keep-alive pooling,
+  Retry-After parsing, full-jitter exponential backoff; zero extra deps for --dry-run-cost).
+- Shared credential detection & redaction delegated to sandbox_v2.core.security.
 - Fixed SHA-256-hashed Reader & binary Judge prompts (separate Cat 1-4 and Cat 5 rubrics).
 - Deterministic on-disk JSONL cache, hard USD budget cap, --dry-run-cost estimator,
-  Wilson 95% confidence intervals, tracked-repo path refusal, and API-key leak guards.
+  Wilson 95% confidence intervals, tracked-repo path refusal, and zero-LLM Cat 5 FP
+  4-bucket diagnostics.
 """
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
 import math
 import os
+import random
 import re
 import string
+import sys
 import time
 import unicodedata
-import urllib.error
-import urllib.request
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import timezone
 from pathlib import Path
 from typing import Any, Callable
 
-try:
-    from nltk.stem import PorterStemmer as _NltkPorterStemmer
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_RUNTIME_ROOT = _REPO_ROOT / "runtime"
+if str(_RUNTIME_ROOT) not in sys.path:
+    sys.path.insert(0, str(_RUNTIME_ROOT))
 
-    _STEMMER = _NltkPorterStemmer()
-    STEMMER_BACKEND = "nltk.PorterStemmer"
-except Exception:
-    _STEMMER = None
-    STEMMER_BACKEND = "stdlib_suffix_normalizer_v1"
+from sandbox_v2 import bitemporal, c1
+from sandbox_v2.core import security
+
+STEMMER_OFFICIAL = "nltk_porter"
+STEMMER_STDLIB_FALLBACK = "stdlib_suffix_normalizer_v1_approx"
+_PORTER_CACHE: tuple[type[Any], Any] | None = None
+
+CAT5_FP_BUCKETS = (
+    "actor_missing",
+    "veto_bypass_high_rr",
+    "low_margin_fp",
+    "non_actor_premise_swap",
+)
 
 # Pinned prompts (SHA-256 hashed into benchmark provenance).
 READER_SYSTEM_PROMPT = (
@@ -110,16 +124,15 @@ DEFAULT_PRICING_USD_PER_1M = (0.50, 1.50)
 _PUNCT_CHARS = set(string.punctuation) | {"\u2018", "\u2019", "\u201c", "\u201d", "\u2013", "\u2014", "\u2026"}
 _ARTICLES_RE = re.compile(r"\b(?:a|an|the|and)\b")
 _VOWEL_RE = re.compile(r"[aeiouy]")
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b", re.IGNORECASE),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+
+_MISSING_NLTK_MSG = (
+    "Install optional requirements-eval.txt (nltk>=3.9) for official Snap Research "
+    "PorterStemmer F1 parity, or pass --allow-stdlib-stem for approximate fallback."
 )
 
 
 class SecretLeakError(ValueError):
-    """Raised when an API key or secret token pattern is detected in output data."""
+    """Raised when an API key or credential pattern is detected in output data."""
 
 
 class BudgetExceededError(RuntimeError):
@@ -127,7 +140,7 @@ class BudgetExceededError(RuntimeError):
 
 
 def _stdlib_stem(word: str) -> str:
-    """Minimal, deterministic English suffix normalizer used when nltk is absent."""
+    """Minimal, deterministic English suffix normalizer used only with --allow-stdlib-stem."""
     if len(word) <= 3 or any(ch.isdigit() for ch in word):
         return word
     w = word
@@ -166,10 +179,44 @@ def _stdlib_stem(word: str) -> str:
     return w
 
 
-def stem_token(token: str) -> str:
-    if _STEMMER is not None:
-        return _STEMMER.stem(token)
-    return _stdlib_stem(token)
+def _get_nltk_porter() -> Any:
+    global _PORTER_CACHE
+    from nltk.stem import PorterStemmer
+
+    if _PORTER_CACHE is not None and _PORTER_CACHE[0] is PorterStemmer:
+        return _PORTER_CACHE[1]
+    inst = PorterStemmer()
+    _PORTER_CACHE = (PorterStemmer, inst)
+    return inst
+
+
+def _resolve_stemmer(*, allow_stdlib_stem: bool = False) -> tuple[Callable[[str], str], str, bool]:
+    try:
+        stemmer = _get_nltk_porter()
+        return stemmer.stem, STEMMER_OFFICIAL, False
+    except ImportError as exc:
+        if allow_stdlib_stem:
+            return _stdlib_stem, STEMMER_STDLIB_FALLBACK, True
+        raise RuntimeError(_MISSING_NLTK_MSG) from exc
+
+
+def get_stemmer_metadata(*, allow_stdlib_stem: bool = False, require: bool = True) -> dict[str, Any]:
+    """Return active stemmer metadata, failing fast when required and nltk is absent."""
+    if require:
+        _, name, non_std = _resolve_stemmer(allow_stdlib_stem=allow_stdlib_stem)
+        return {"stemmer": name, "non_standard_stemmer": non_std}
+    try:
+        _get_nltk_porter()
+        return {"stemmer": STEMMER_OFFICIAL, "non_standard_stemmer": False}
+    except ImportError:
+        if allow_stdlib_stem:
+            return {"stemmer": STEMMER_STDLIB_FALLBACK, "non_standard_stemmer": True}
+        return {"stemmer": "not_used", "non_standard_stemmer": False}
+
+
+def stem_token(token: str, *, allow_stdlib_stem: bool = False) -> str:
+    stem_fn, _, _ = _resolve_stemmer(allow_stdlib_stem=allow_stdlib_stem)
+    return stem_fn(token)
 
 
 def normalize_answer(text: Any) -> str:
@@ -180,12 +227,17 @@ def normalize_answer(text: Any) -> str:
     return " ".join(norm.split())
 
 
-def _pair_token_f1_em(pred: str, gold: str) -> tuple[float, float]:
+def _pair_token_f1_em(
+    pred: str,
+    gold: str,
+    *,
+    stem_fn: Callable[[str], str],
+) -> tuple[float, float]:
     norm_pred = normalize_answer(pred)
     norm_gold = normalize_answer(gold)
     em = 1.0 if norm_pred == norm_gold else 0.0
-    p_toks = [stem_token(t) for t in norm_pred.split()]
-    g_toks = [stem_token(t) for t in norm_gold.split()]
+    p_toks = [stem_fn(t) for t in norm_pred.split()]
+    g_toks = [stem_fn(t) for t in norm_gold.split()]
     if not p_toks or not g_toks:
         return (1.0 if p_toks == g_toks else 0.0), em
     common = Counter(p_toks) & Counter(g_toks)
@@ -197,21 +249,35 @@ def _pair_token_f1_em(pred: str, gold: str) -> tuple[float, float]:
     return (2.0 * prec * rec) / (prec + rec), em
 
 
-def score_token_f1_em(pred: Any, gold: Any, category: int) -> dict[str, float]:
+def score_token_f1_em(
+    pred: Any,
+    gold: Any,
+    category: int,
+    *,
+    allow_stdlib_stem: bool = False,
+) -> dict[str, Any]:
     """Official LoCoMo Token-F1 and Exact Match scorer (with Cat 1 comma-split max-match)."""
+    stem_fn, stemmer_name, non_std = _resolve_stemmer(allow_stdlib_stem=allow_stdlib_stem)
     pred_s = "" if pred is None else str(pred)
     gold_s = "" if gold is None else str(gold)
     if int(category) == 1:
         pred_parts = [p.strip() for p in pred_s.split(",") if p.strip()] or [pred_s]
         gold_parts = [g.strip() for g in gold_s.split(",") if g.strip()] or [gold_s]
-        per_gold = [max(_pair_token_f1_em(p, g)[0] for p in pred_parts) for g in gold_parts]
+        per_gold = [max(_pair_token_f1_em(p, g, stem_fn=stem_fn)[0] for p in pred_parts) for g in gold_parts]
         f1 = sum(per_gold) / len(per_gold)
         norm_p_set = {normalize_answer(p) for p in pred_parts}
         norm_g_set = {normalize_answer(g) for g in gold_parts}
         em = 1.0 if (norm_p_set == norm_g_set and len(pred_parts) == len(gold_parts)) else 0.0
-        return {"f1": round(f1, 6), "em": round(em, 6)}
-    f1, em = _pair_token_f1_em(pred_s, gold_s)
-    return {"f1": round(f1, 6), "em": round(em, 6)}
+    else:
+        f1, em = _pair_token_f1_em(pred_s, gold_s, stem_fn=stem_fn)
+    out: dict[str, Any] = {
+        "f1": round(f1, 6),
+        "em": round(em, 6),
+        "stemmer": stemmer_name,
+    }
+    if non_std:
+        out["non_standard_stemmer"] = True
+    return out
 
 
 def wilson_ci95(k: int, n: int) -> tuple[float, float]:
@@ -234,7 +300,7 @@ def wilson_ci95(k: int, n: int) -> tuple[float, float]:
 
 
 def validate_external_path(path: Path, repo_root: Path, *, flag_name: str = "path") -> Path:
-    """Refuse writing caches or raw predictions inside the tracked git repository."""
+    """Refuse datasets, snapshots, caches, or raw predictions inside the tracked git repository."""
     target = Path(path).expanduser().resolve()
     root = Path(repo_root).expanduser().resolve()
     norm_target = Path(os.path.normcase(str(target)))
@@ -247,32 +313,66 @@ def validate_external_path(path: Path, repo_root: Path, *, flag_name: str = "pat
     return target
 
 
-def redact_secrets(text: str, secret_values: tuple[str, ...] = ()) -> str:
-    out = str(text)
-    for secret in secret_values:
+def redact_secrets(text: Any, secret_values: tuple[str, ...] = ()) -> str:
+    """Redact runtime API keys and shared credential patterns via sandbox_v2.core.security."""
+    if text is None:
+        return ""
+    if isinstance(text, (dict, list, tuple, set, frozenset)):
+        out = security.redact_credential(text, replacement="[REDACTED]")
+        for secret in sorted(secret_values, key=len, reverse=True):
+            if secret and len(secret) >= 8:
+                out = out.replace(secret, "[REDACTED]")
+        return out
+    out = text.decode("utf-8", errors="replace") if isinstance(text, (bytes, bytearray)) else str(text)
+    for secret in sorted(secret_values, key=len, reverse=True):
         if secret and len(secret) >= 8:
             out = out.replace(secret, "[REDACTED]")
-    for pat in _SECRET_PATTERNS:
-        out = pat.sub("[REDACTED]", out)
-    return out
+    return security.redact_credential(out, replacement="[REDACTED]")
 
 
 def assert_no_secrets(payload: Any, *, secret_values: tuple[str, ...] = (), _path: str = "$") -> None:
-    """Recursively verify that no API key or sk- token leaks into serialized artifacts."""
-    if isinstance(payload, str):
-        for secret in secret_values:
-            if secret and len(secret) >= 8 and secret in payload:
-                raise SecretLeakError(f"Runtime API secret detected in output at {_path}")
-        for pat in _SECRET_PATTERNS:
-            if pat.search(payload):
-                raise SecretLeakError(f"Secret key pattern detected in output at {_path}")
-    elif isinstance(payload, dict):
-        for k, v in payload.items():
-            assert_no_secrets(str(k), secret_values=secret_values, _path=f"{_path}.<key>")
-            assert_no_secrets(v, secret_values=secret_values, _path=f"{_path}.{k}")
-    elif isinstance(payload, (list, tuple)):
-        for idx, item in enumerate(payload):
-            assert_no_secrets(item, secret_values=secret_values, _path=f"{_path}[{idx}]")
+    """Iteratively verify that no API key or credential leaks into serialized artifacts."""
+    long_secrets = tuple(s for s in secret_values if s and len(s) >= 8)
+    seen: set[int] = set()
+    stack: list[tuple[Any, str]] = [(payload, _path)]
+    while stack:
+        cur, path = stack.pop()
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode("utf-8", errors="replace")
+        if isinstance(cur, str):
+            for secret in long_secrets:
+                if secret in cur:
+                    raise SecretLeakError(f"Runtime API secret detected in output at {path}")
+            if security.contains_secret_token(cur):
+                raise SecretLeakError(f"Secret key pattern detected in output at {path}")
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            for k, v in cur.items():
+                stack.append((v, f"{path}.{k}"))
+                stack.append((k, f"{path}.<key>"))
+        elif isinstance(cur, (list, tuple, set, frozenset)):
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            for idx, item in enumerate(cur):
+                stack.append((item, f"{path}[{idx}]"))
+    if _path == "$" and isinstance(payload, (dict, list, tuple, set, frozenset)):
+        if security.contains_secret_token(payload):
+            raise SecretLeakError("Secret key pattern detected in structured output at $")
+        try:
+            serialized = json.dumps(payload, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            serialized = None
+        if serialized is not None:
+            for secret in long_secrets:
+                if secret in serialized:
+                    raise SecretLeakError("Runtime API secret detected in serialized output at $")
+            if security.contains_secret_token(serialized):
+                raise SecretLeakError("Secret key pattern detected in serialized output at $")
 
 
 def model_pricing_usd(model: str) -> tuple[float, float]:
@@ -357,14 +457,8 @@ def _parse_epoch(value: Any) -> float | None:
             return num if math.isfinite(num) else None
         except ValueError:
             pass
-        try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
-        except ValueError:
-            return None
-    return None
+    dt = bitemporal.parse_session_date(value)
+    return dt.timestamp() if dt is not None else None
 
 
 def format_reader_context(
@@ -386,6 +480,7 @@ def format_reader_context(
         return (1, 0.0, idx)
 
     ordered = [it for _, it in sorted(enumerate(items), key=_sort_key)]
+
     def _anchor_text(raw: str, ref_val: Any) -> str:
         if anchor_fn is not None and ref_val is not None:
             try:
@@ -453,8 +548,175 @@ def parse_judge_verdict(raw_text: str) -> int:
     raise ValueError(f"Unparseable judge verdict: {cleaned[:120]!r}")
 
 
+def parse_retry_after(header_value: str | None, *, now: float | None = None) -> float | None:
+    """Parse HTTP Retry-After header (delta-seconds or HTTP-date), clamped to [0.5, 60.0]s."""
+    if header_value is None:
+        return None
+    raw = str(header_value).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if math.isfinite(secs):
+            return max(0.5, min(60.0, secs))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref_now = time.time() if now is None else float(now)
+        delta = dt.timestamp() - ref_now
+        if math.isfinite(delta):
+            return max(0.5, min(60.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    retry_after: str | None = None,
+    *,
+    now: float | None = None,
+) -> float:
+    parsed = parse_retry_after(retry_after, now=now)
+    if parsed is not None:
+        return parsed
+    cap = min(8.0, 1.5 * (2**attempt))
+    return random.uniform(0.0, cap)
+
+
+def classify_cat5_fp_bucket(
+    items: list[dict[str, Any]],
+    meta: dict[str, Any] | None = None,
+) -> str | None:
+    """Classify a non-empty Cat 5 adversarial retrieval into 4 mutually exclusive zero-LLM buckets.
+
+    Returns None when items is empty (abstention). Otherwise returns exactly one of:
+    - actor_missing: not queried_actors
+    - veto_bypass_high_rr: queried_actors and vetoed_count > 0 and best_rr >= 0.72
+    - low_margin_fp: remaining queried_actors with best_rr < 0.50 or literal_track rescue
+      or (vetoed_count > 0 and veto_gap < 1.0)
+    - non_actor_premise_swap: remaining (queried_actors, vetoed_count == 0, best_rr >= 0.50)
+    """
+    if not items:
+        return None
+
+    m = meta if isinstance(meta, dict) else {}
+    evidences: list[dict[str, Any]] = []
+    for it in items:
+        parts = it.get("parts") if isinstance(it.get("parts"), dict) else {}
+        ev = parts.get("rr_evidence") if isinstance(parts.get("rr_evidence"), dict) else it.get("rr_evidence")
+        if isinstance(ev, dict):
+            evidences.append(ev)
+
+    queried_actors: list[str]
+    if m.get("queried_actors") is not None:
+        queried_actors = [str(a) for a in m["queried_actors"] if str(a).strip()]
+    else:
+        ev_actors = next((ev.get("queried_actors") for ev in evidences if ev.get("queried_actors") is not None), None)
+        if ev_actors is not None:
+            queried_actors = [str(a) for a in ev_actors if str(a).strip()]
+        elif isinstance(m.get("query"), str) and m["query"].strip():
+            queried_actors = c1.queried_actors(m["query"])
+        else:
+            queried_actors = []
+
+    if not queried_actors:
+        return "actor_missing"
+
+    if m.get("vetoed_count") is not None:
+        vetoed_count = int(m["vetoed_count"])
+    else:
+        vc_vals = [int(ev["vetoed_count"]) for ev in evidences if ev.get("vetoed_count") is not None]
+        vetoed_count = max(vc_vals) if vc_vals else 0
+
+    if m.get("best_rr") is not None:
+        best_rr = float(m["best_rr"])
+    else:
+        item_rrs: list[float] = []
+        for it in items:
+            parts = it.get("parts") if isinstance(it.get("parts"), dict) else {}
+            rr_val = parts.get("rr") if parts.get("rr") is not None else it.get("rr")
+            if isinstance(rr_val, (int, float)) and not isinstance(rr_val, bool) and math.isfinite(rr_val):
+                item_rrs.append(float(rr_val))
+        if item_rrs:
+            best_rr = max(item_rrs)
+        else:
+            ev_bests = [
+                float(ev["best"])
+                for ev in evidences
+                if isinstance(ev.get("best"), (int, float))
+                and not isinstance(ev.get("best"), bool)
+                and math.isfinite(ev["best"])
+            ]
+            best_rr = max(ev_bests) if ev_bests else 0.0
+
+    literal_track = bool(m.get("literal_track")) or any(
+        bool((it.get("parts") or {}).get("literal") or it.get("literal_track"))
+        for it in items
+    )
+
+    if m.get("veto_gap") is not None and isinstance(m["veto_gap"], (int, float)) and math.isfinite(m["veto_gap"]):
+        veto_gap: float | None = float(m["veto_gap"])
+    else:
+        vg_vals = [
+            float(ev["veto_gap"])
+            for ev in evidences
+            if isinstance(ev.get("veto_gap"), (int, float))
+            and not isinstance(ev.get("veto_gap"), bool)
+            and math.isfinite(ev["veto_gap"])
+        ]
+        veto_gap = min(vg_vals) if vg_vals else None
+
+    if vetoed_count > 0 and best_rr >= 0.72:
+        return "veto_bypass_high_rr"
+
+    if best_rr < 0.50 or literal_track or (vetoed_count > 0 and (veto_gap is None or veto_gap < 1.0)) or vetoed_count > 0:
+        return "low_margin_fp"
+
+    return "non_actor_premise_swap"
+
+
+def aggregate_cat5_fp_breakdown(records: list[Any]) -> dict[str, Any]:
+    """Aggregate Cat 5 FP buckets across records so the 4 bucket counts sum exactly to non_empty."""
+    counts = {bucket: 0 for bucket in CAT5_FP_BUCKETS}
+    total = len(records)
+    for rec in records:
+        if rec is None:
+            continue
+        if isinstance(rec, str):
+            bucket: str | None = rec
+        elif isinstance(rec, dict):
+            if "fp_bucket" in rec:
+                bucket = rec["fp_bucket"]
+            else:
+                bucket = classify_cat5_fp_bucket(rec.get("items") or [], rec.get("meta"))
+        else:
+            continue
+        if bucket is None:
+            continue
+        if bucket not in counts:
+            raise ValueError(f"Unknown Cat 5 FP bucket: {bucket!r}")
+        counts[bucket] += 1
+
+    non_empty = sum(counts.values())
+    return {
+        **counts,
+        "non_empty": non_empty,
+        "total": total,
+        "rates": {
+            bucket: round(counts[bucket] / non_empty, 4) if non_empty else 0.0
+            for bucket in CAT5_FP_BUCKETS
+        },
+    }
+
+
 class OpenAICompatClient:
-    """Minimal stdlib urllib.request client with JSONL caching and hard USD cost cap."""
+    """Lazy persistent httpx.Client wrapper with JSONL caching, Retry-After, and hard USD cap."""
 
     def __init__(
         self,
@@ -466,6 +728,7 @@ class OpenAICompatClient:
         max_cost_usd: float = 10.0,
         timeout_s: float = 60.0,
         max_retries: int = 3,
+        transport: Any = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key_env = api_key_env
@@ -473,6 +736,8 @@ class OpenAICompatClient:
         self.max_cost_usd = float(max_cost_usd)
         self.timeout_s = float(timeout_s)
         self.max_retries = max(1, int(max_retries))
+        self._transport = transport
+        self._client: Any = None
         self.cache_path = validate_external_path(cache_path, repo_root, flag_name="--qa-cache")
         self._cache: dict[str, dict[str, Any]] = {}
         self.prompt_tokens = 0
@@ -481,6 +746,32 @@ class OpenAICompatClient:
         self.cache_hits = 0
         self.estimated_cost_usd = 0.0
         self._load_cache()
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            try:
+                import httpx
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Install optional requirements-eval.txt (httpx>=0.27) for --qa-eval network calls, "
+                    "or use --dry-run-cost for zero-dependency offline cost estimation."
+                ) from exc
+            kwargs: dict[str, Any] = {"timeout": self.timeout_s}
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            self._client = httpx.Client(**kwargs)
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+
+    def __enter__(self) -> OpenAICompatClient:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     @property
     def secret_values(self) -> tuple[str, ...]:
@@ -556,62 +847,72 @@ class OpenAICompatClient:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
-            "User-Agent": "dsh-local-memory-locomo-eval/2.0",
+            "User-Agent": "dsh-local-memory-locomo-eval/3.0",
         }
 
+        client = self._get_client()
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
-            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                    raw = json.loads(resp.read().decode("utf-8"))
-                choices = raw.get("choices") or []
-                content = str((choices[0].get("message") or {}).get("content") or "").strip()
-                usage = raw.get("usage") or {}
-                p_toks = int(usage.get("prompt_tokens") or est_in)
-                c_toks = int(usage.get("completion_tokens") or max(1, len(content) // 4))
-                self.prompt_tokens += p_toks
-                self.completion_tokens += c_toks
-                self.api_calls += 1
-                self.estimated_cost_usd += self._account_cost(model, p_toks, c_toks)
-                rec = {
-                    "key": cache_key,
-                    "model": model,
-                    "seed": int(seed),
-                    "content": content,
-                    "prompt_tokens": p_toks,
-                    "completion_tokens": c_toks,
-                }
-                self._cache[cache_key] = rec
-                self._append_cache(rec)
-                return content
-            except urllib.error.HTTPError as exc:
-                err_body = ""
-                try:
-                    err_body = exc.read().decode("utf-8", errors="replace")[:300]
-                except Exception:
-                    pass
-                safe_msg = redact_secrets(f"HTTP {exc.code}: {err_body}", self.secret_values)
-                if exc.code == 400 and json_mode and "response_format" in err_body.lower():
-                    payload.pop("response_format", None)
-                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                    json_mode = False
-                    continue
-                last_err = RuntimeError(safe_msg)
-                if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
-                    time.sleep(min(8.0, 1.5 * (2**attempt)))
-                    continue
-                raise last_err from None
+                resp = client.post(url, json=payload, headers=headers)
             except Exception as exc:
                 last_err = RuntimeError(redact_secrets(str(exc), self.secret_values))
                 if attempt + 1 < self.max_retries:
-                    time.sleep(min(8.0, 1.5 * (2**attempt)))
+                    time.sleep(_compute_retry_delay(attempt))
                     continue
                 raise last_err from None
+
+            if resp.status_code >= 400:
+                raw_body = resp.text or ""
+                safe_body = redact_secrets(raw_body, self.secret_values)[:300]
+                safe_msg = f"HTTP {resp.status_code}: {safe_body}"
+                last_err = RuntimeError(safe_msg)
+                if (
+                    resp.status_code == 400
+                    and json_mode
+                    and "response_format" in raw_body.lower()
+                    and attempt + 1 < self.max_retries
+                ):
+                    payload.pop("response_format", None)
+                    json_mode = False
+                    continue
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+                    time.sleep(_compute_retry_delay(attempt, resp.headers.get("Retry-After")))
+                    continue
+                raise last_err
+
+            try:
+                raw = resp.json()
+            except Exception as exc:
+                last_err = RuntimeError(redact_secrets(str(exc), self.secret_values))
+                if attempt + 1 < self.max_retries:
+                    time.sleep(_compute_retry_delay(attempt))
+                    continue
+                raise last_err from None
+
+            choices = raw.get("choices") or []
+            content = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            usage = raw.get("usage") or {}
+            p_toks = int(usage.get("prompt_tokens") or est_in)
+            c_toks = int(usage.get("completion_tokens") or max(1, len(content) // 4))
+            self.prompt_tokens += p_toks
+            self.completion_tokens += c_toks
+            self.api_calls += 1
+            self.estimated_cost_usd += self._account_cost(model, p_toks, c_toks)
+            rec = {
+                "key": cache_key,
+                "model": model,
+                "seed": int(seed),
+                "content": content,
+                "prompt_tokens": p_toks,
+                "completion_tokens": c_toks,
+            }
+            self._append_cache(rec)
+            self._cache[cache_key] = rec
+            return content
         raise last_err or RuntimeError("chat_completion failed")
 
     def usage_summary(self) -> dict[str, Any]:
@@ -637,9 +938,12 @@ class LoCoMoQAEvaluator:
         judge_runs: int = 3,
         seed: int = 0,
         anchor_fn: Callable[[str, Any], str] | None = None,
+        allow_stdlib_stem: bool = False,
     ) -> None:
         if judge_runs not in (1, 3):
             raise ValueError(f"judge_runs must be 1 or 3, got {judge_runs}")
+        self.allow_stdlib_stem = bool(allow_stdlib_stem)
+        self.stemmer_info = get_stemmer_metadata(allow_stdlib_stem=self.allow_stdlib_stem, require=True)
         self.client = client
         self.reader_model = reader_model
         self.judge_model = judge_model
@@ -737,7 +1041,7 @@ class LoCoMoQAEvaluator:
     ) -> dict[str, Any]:
         gold_s = "" if gold is None else str(gold)
         pred = self.answer_question(question, items)
-        lex = score_token_f1_em(pred, gold_s, category)
+        lex = score_token_f1_em(pred, gold_s, category, allow_stdlib_stem=self.allow_stdlib_stem)
         judged = self.judge_answerable(question, gold_s, pred)
         return {
             "prediction": pred,

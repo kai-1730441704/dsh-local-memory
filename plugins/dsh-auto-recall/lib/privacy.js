@@ -6,14 +6,7 @@ import {
 } from './auth-gate.js';
 import { HOT_PRIVATE_TAG_PATTERNS } from './limits.js';
 import { isLifeAutoSession } from './message.js';
-
-const TURN_SRC_TAIL = /\/D\d+:\d+$/u;
-
-function stripTurnTail(source) {
-  if (typeof source !== 'string') return '';
-  const trimmed = source.trim();
-  return trimmed ? trimmed.replace(TURN_SRC_TAIL, '') : '';
-}
+import { stripTurnTail } from './_shared/markers.js';
 
 export function createPrivacy({ ctx, runtimeConfig, isV2 }) {
   function resolveMoodExposure(sessionId, pre) {
@@ -84,7 +77,9 @@ export function createPrivacy({ ctx, runtimeConfig, isV2 }) {
   function filterAllowedRecallItems(items, allowPrivate, exposure) {
     if (!Array.isArray(items)) return [];
     return items.flatMap((item) => {
-      if (item?.status !== 'live' || (item.privacy === 'private' && !allowPrivate)
+      if (item?.status !== 'live'
+          || (item.privacy === 'private' && !allowPrivate)
+          || (exposure?.suppressWork && item.zone === 'work')
           || containsCredential(item.source, item.subject, item.heading, item.heading_full, item.text)) return [];
       const text = String(item.text || '');
       const itemSourceGroup = stripTurnTail(item.source);

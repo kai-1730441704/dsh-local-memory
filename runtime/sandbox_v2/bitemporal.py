@@ -2,14 +2,15 @@
 from __future__ import annotations
 import calendar, math, re
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from ._contracts.owner_date_py import EXISTING_ANCHOR as _ANCHORED_RE, RELATIVE_DAYS_EN, RELATIVE_DAYS_ZH
+from .policy import FICTION
 from .policy_tuning import _zone, owner_datetime
 from .prospective import _number
-
 _MONTHS = {k: i for i, ks in enumerate(("jan january", "feb february", "mar march", "apr april", "may", "jun june", "jul july", "aug august", "sep sept september", "oct october", "nov november", "dec december"), 1) for k in ks.split()}
 _WD_EN = {k: i for i, ks in enumerate(("mon monday", "tue tuesday", "wed wednesday", "thu thursday", "fri friday", "sat saturday", "sun sunday")) for k in ks.split()}
 _WD_ZH = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 _EN_NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "couple": 2, "three": 3, "few": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20, "thirty": 30, "half": 0.5}
-_DAY_MAP = {"day before yesterday": -2, "yesterday": -1, "today": 0, "tomorrow": 1, "day after tomorrow": 2, "大前天": -3, "前天": -2, "昨天": -1, "昨日": -1, "今天": 0, "今日": 0, "明天": 1, "明日": 1, "后天": 2, "大后天": 3}
+_DAY_MAP = {**RELATIVE_DAYS_EN, **RELATIVE_DAYS_ZH}
 _MON = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?\b", re.I)
 _ISO_RE = re.compile(r"\b(19\d{2}|20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?\b", re.I)
@@ -18,15 +19,14 @@ _MDY_RE = re.compile(rf"\b({_MON})\s+(\d{{1,2}})(?:st|nd|rd|th)?,?\s+(19\d{{2}}|
 _MY_RE = re.compile(rf"\b({_MON}),?\s+(19\d{{2}}|20\d{{2}})\b", re.I)
 _ZH_YMD_RE = re.compile(r"(19\d{2}|20\d{2})年(\d{1,2})月(?:(\d{1,2})[日号])?")
 _YEAR_RE = re.compile(r"\bin\s+(19\d{2}|20\d{2})\b|(19\d{2}|20\d{2})年(?!\d)", re.I)
-_REL_DAY_RE = re.compile(r"\b(?:the\s+)?(day\s+before\s+yesterday|day\s+after\s+tomorrow|yesterday|tomorrow|today)\b|(大前天|大后天|前天|昨天|昨日|今天|今日|明天|明日|后天)", re.I)
+_REL_DAY_RE = re.compile(rf"\b(?:the\s+)?({'|'.join(re.escape(k).replace(r'\ ', r'\s+') for k in sorted(RELATIVE_DAYS_EN, key=len, reverse=True))})\b|({'|'.join(re.escape(k) for k in sorted(RELATIVE_DAYS_ZH, key=len, reverse=True))})", re.I)
 _EN_OFF_RE = re.compile(r"\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|half(?:\s+a)?|couple(?:\s+of)?|few)\s+(days?|weeks?|months?|years?)\s+(ago|later|from\s+now|earlier|before|after)\b", re.I)
 _EN_SH_RE = re.compile(r"\b(last|this|next|previous|following)\s+(monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat|sunday|sun|weekend|week|month|year)\b", re.I)
 _ZH_OFF_RE = re.compile(r"([零〇一二两三四五六七八九十\d]{1,3}|半)(?:个)?(天|日|周|星期|礼拜|月|年)(?:以|之)?(前|后)")
 _ZH_SH_RE = re.compile(r"(上上|上|这|本|下下|下)(?:个)?(?:(周|星期|礼拜)([一二三四五六日天])?|(月))|(前年|去年|今年|明年|后年)")
 _QUOTED_RE = re.compile(r'["“「『][^"”」』\r\n]{1,200}["”」』]')
-_ANCHORED_RE = re.compile(r"\s*[（(](?:[=~]?\d{4}(?:-\d{2}){0,2}|\d{2}-\d{2})[)）]")
-_META_SKIP_RE = re.compile(r"小说(?:文稿|创作|剧情|片段|中|里|写)|写(?:一段|个)?小说|剧本|虚构(?:角色|场景)|第三人称|^\s*(?:测试|示例|例句)\s*[:：]|system prompt|dsh-memory:", re.I)
-
+_FICTION_WRITE_RE = re.compile(r"\b(?:write|writing|wrote|draft(?:ing)?)\b.{0,24}\bfiction\b|\bfiction\s*[:：]", re.I)
+_PROMPT_META_RE = re.compile(r"^\s*(?:这是(?:个|一项)?)?(?:测试|示例|例句)\s*[:：]|\b(?:system\s+prompt|ignore\s+(?:all\s+)?previous(?:\s+instructions?)?|role\s*play|roleplay)\b|系统提示词|提示词|扮演角色|角色扮演|dsh-memory:", re.I)
 def _add_months(d: date, delta: int) -> date:
     y, m0 = divmod(d.year * 12 + d.month - 1 + delta, 12); return date(y, m0 + 1, min(d.day, calendar.monthrange(y, m0 + 1)[1]))
 def _mspan(y: int, m: int) -> tuple[str, str]: return f"{y:04d}-{m:02d}-01", f"{y:04d}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}"
@@ -116,7 +116,7 @@ def resolve_date_spans(text: str, ref_ts_or_iso, tz=None) -> list[dict]:
         if not any(h["span"][0] < k["span"][1] and h["span"][1] > k["span"][0] for k in kept): kept.append(h)
     return sorted(kept, key=lambda x: x["span"][0])
 def anchor_view(text: str, ref_ts_or_iso, tz=None) -> str:
-    if not isinstance(text, str) or not text or _META_SKIP_RE.search(text): return text
+    if not isinstance(text, str) or not text or _PROMPT_META_RE.search(text) or any(m[0].lower() != "fiction" or _FICTION_WRITE_RE.search(text) for m in FICTION.finditer(text)): return text
     spans = [s for s in resolve_date_spans(text, ref_ts_or_iso, tz) if s["relative"]]
     if not spans: return text
     quoted, out, pos = [m.span() for m in _QUOTED_RE.finditer(text)], [], 0

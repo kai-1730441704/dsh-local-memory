@@ -2633,6 +2633,8 @@ def test_phase2a_hotfix_actor_per_item_cap_probes_and_p2_cleanups(tmp_path: Path
     # 3. P1-7: Cat 5 compression guard rejects low-predicate-cov low-rr survivor when vetoed_best_rr >= 0.35.
     c_veto_mid = mk_item(10, "Caroline: Hey Melanie, I went to the LGBTQ support group.", actor="Caroline")
     c_weak_sur = mk_item(11, "Melanie: I baked sourdough bread at home.", actor="Melanie")
+    c_weak_sur["cos"] = 0.18
+    c_weak_sur["raw_cos"] = 0.18
     class _TableRR:
         def rerank(self, query, docs, **opts):
             sc = [0.42 if "LGBTQ" in d else 0.40 for d in docs]
@@ -2726,4 +2728,863 @@ def test_phase2a_hotfix_actor_per_item_cap_probes_and_p2_cleanups(tmp_path: Path
             assert all(not k.startswith("_") for k in auto_items[0])
     finally:
         worker.close()
+
+
+def test_wave0_project_supersessions_skips_retired_chunks(tmp_path: Path):
+    from sandbox_v2 import c1
+    from sandbox_v2.core import db as core_db, governance as core_gov, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import transaction
+
+    worker, db_path, _ = _make_worker(tmp_path)
+    try:
+        r1 = _rpc(
+            worker,
+            "memory.edit_or_create",
+            {"subject": "LegacyCache", "text": "LegacyCache uses Redis 6 on port 6379.", "kind": "fact", "importance": 3},
+        )["result"]
+        r2 = _rpc(
+            worker,
+            "memory.edit_or_create",
+            {"subject": "ModernCache", "text": "LegacyCache moved to Valkey 8 on port 6380.", "kind": "fact", "importance": 5},
+        )["result"]
+        old_id, new_id = int(r1["id"]), int(r2["id"])
+
+        with connect(db_path) as conn:
+            old_cid = conn.execute("SELECT id FROM chunks WHERE mem_id=?", (old_id,)).fetchone()[0]
+            new_cid = conn.execute("SELECT id FROM chunks WHERE mem_id=?", (new_id,)).fetchone()[0]
+            with transaction(conn):
+                conn.execute("UPDATE memories SET write_actor='agent_auto' WHERE id=?", (old_id,))
+                conn.execute("UPDATE chunks SET write_actor='agent_auto' WHERE mem_id=?", (old_id,))
+                conn.execute("UPDATE memory_dynamics SET write_actor='agent_auto' WHERE mem_id=?", (old_id,))
+                retired = core_gov.retire_memory_automatically(
+                    conn, old_id, "single_slot_conflict", superseded_by=new_id
+                )
+                assert retired >= 1
+                core_text.project_supersessions(conn, old_id)
+                core_db.rebuild_edges(conn)
+
+            audit = core_gov.governance_audit(conn)
+            assert audit["retired_edges"] == 0
+            assert audit["ok"] is True
+            edge = conn.execute(
+                "SELECT 1 FROM edges WHERE src_id=? AND dst_id=? AND type='supersedes'", (old_cid, new_cid)
+            ).fetchone()
+            assert edge is None
+            # c1.successors still resolves the replacement via supersession_links.
+            succ = c1.successors(conn, [old_cid], "LegacyCache")
+            assert new_cid in succ
+            assert old_cid in succ[new_cid]
+    finally:
+        worker.close()
+
+
+def test_wave0_continuity_excludes_derived_and_auto_facets(tmp_path: Path):
+    from sandbox_v2 import continuity, privacy_guard
+    from sandbox_v2.core import text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, encode, iso_time, transaction
+
+    worker, db_path, _ = _make_worker(tmp_path)
+    try:
+        now = time.time()
+        ts = iso_time(now)
+        sid = "sess-facet-check"
+        scope = {"session_id": sid, "profile_id": "prof-1", "identity_scope": "id-1", "binding_epoch": "ep-1"}
+
+        with connect(db_path) as conn:
+            with transaction(conn):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
+                    ("scope:" + sid, encode(["prof-1", "id-1", sid, "ep-1"])),
+                )
+                rows = [
+                    (701, "NormalNote", "Normal single-session note about tea preference.", "auto_distill"),
+                    (702, "DerivedFacet", "Multi-source derived facet card about tea.", "derived_facet"),
+                    (703, "AutoFacet", "Auto facet card synthesized across sessions.", "auto_facet"),
+                ]
+                for mid, subj, body, skind in rows:
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,'normal',?,?,'live',?,NULL,'L1_active','daily','[]','agent_auto','T1_7d',?)",
+                        (mid, "fact", subj, body, body, 4, "auto/continuity", skind, ts, ts, core_text.sha1_text(body), ts),
+                    )
+                    conn.execute(
+                        "INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,"
+                        "write_actor,last_reinforced_session) VALUES(?,'T1_7d',?,?,NULL,'agent_auto',?)",
+                        (mid, RETENTION["T1_7d"][0], now, sid),
+                    )
+                    privacy_guard.save_origin(conn, "memory", mid, scope)
+
+            same_sess = continuity.fetch_enrichment(
+                conn,
+                session_id=sid,
+                kind="fact",
+                zone="normal",
+                max_items=10,
+                now=now + 5,
+                profile_id="prof-1",
+                identity_scope="id-1",
+                binding_epoch="ep-1",
+            )
+            assert [m["id"] for m in same_sess["memories"]] == [701]
+
+            cross_sess = continuity.fetch_enrichment(
+                conn,
+                session_id="sess-new",
+                kind="new_session",
+                zone="normal",
+                max_items=10,
+                now=now + 5,
+                profile_id="prof-1",
+                identity_scope="id-1",
+                binding_epoch="ep-1",
+            )
+            assert [m["id"] for m in cross_sess["memories"]] == [701]
+    finally:
+        worker.close()
+
+
+def test_wave0_security_google_aiza_and_redact_credential():
+    from sandbox_v2.core import security
+
+    google_key = "AIza" + "SyD1234567890abcdefghijKLMN"
+    openai_key = "sk-" + "proj-AbCdEfGhIjKlMnOpQrStUvWxYz12"
+    gh_key = "ghp_" + "1234567890abcdefghijklmnop"
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    jwt_tok = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_abcdef123456"
+    slack_tok = "xoxb-" + "1234567890-abcdef123456"
+    pem_key = (
+        "-----BEGIN RSA "
+        + "PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234\n-----END RSA "
+        + "PRIVATE KEY-----"
+    )
+
+    assert security.contains_credential(f"key={google_key}") is True
+    assert security.contains_credential(google_key) is True
+
+    # Clean JSON benchmark blob & doc placeholders must pass untouched.
+    clean_blob = json.dumps(
+        {
+            "schema_version": 2,
+            "token_count": 42,
+            "max_token": 128,
+            "prompt_tokens": 512,
+            "api_key": "",
+            "api_key_env": "OPENAI_API_KEY",
+            "secret_values": [],
+            "doc": "Use <your-api-key>, sk-xxxx, or Authorization: Bearer <http_token> in examples.",
+        },
+        ensure_ascii=False,
+    )
+    assert security.redact_credential(clean_blob) == clean_blob
+    assert json.loads(security.redact_credential(clean_blob))["token_count"] == 42
+
+    # Mixed JSON blob with real secrets redacts every secret while preserving JSON structure & safe fields.
+    dirty_blob = json.dumps(
+        {
+            "token_count": 12,
+            "api_key": "",
+            "google": google_key,
+            "note": f"leaked {openai_key}",
+            "gh": gh_key,
+            "aws": aws_key,
+            "jwt": jwt_tok,
+            "slack": slack_tok,
+            "bearer": f"Bearer {openai_key}",
+            "pem": pem_key,
+            "placeholder": "<your-api-key>",
+            "example": "sk-xxxx",
+        },
+        ensure_ascii=False,
+    )
+    redacted = security.redact_credential(dirty_blob)
+    for secret in (google_key, openai_key, gh_key, aws_key, jwt_tok, slack_tok, "MIIEowIBAAKCAQEA1234"):
+        assert secret not in redacted
+    parsed = json.loads(redacted)
+    assert parsed["token_count"] == 12
+    assert parsed["api_key"] == ""
+    assert parsed["google"] == "[REDACTED]"
+    assert parsed["note"] == "leaked [REDACTED]"
+    assert parsed["gh"] == "[REDACTED]"
+    assert parsed["aws"] == "[REDACTED]"
+    assert parsed["jwt"] == "[REDACTED]"
+    assert parsed["slack"] == "[REDACTED]"
+    assert parsed["bearer"] == "[REDACTED]"
+    assert parsed["pem"] == "[REDACTED]"
+    assert parsed["placeholder"] == "<your-api-key>"
+    assert parsed["example"] == "sk-xxxx"
+    assert security.redact_credential(redacted) == redacted
+
+
+def test_wave0_contracts_ssot_parity():
+    import reranker_service
+    from sandbox_v2 import bitemporal, c1
+    from sandbox_v2._contracts import markers_py, owner_date_py
+
+    contracts_dir = RUNTIME_ROOT / "sandbox_v2" / "_contracts"
+    markers_json = json.loads((contracts_dir / "markers.json").read_text(encoding="utf-8"))
+    owner_date_json = json.loads((contracts_dir / "owner-date.json").read_text(encoding="utf-8"))
+    instructs_json = json.loads((contracts_dir / "rerank-instructs.json").read_text(encoding="utf-8"))
+
+    # markers.json SSOT parity
+    assert markers_py.TURN_SRC_TAIL.pattern == markers_json["turnSrcTail"]
+    assert markers_py.TURN_TAG.pattern == markers_json["turnTag"]
+    assert markers_py.CAPTION_TAG.pattern == markers_json["captionTag"]
+    assert markers_py.PHOTO_TAG_PREFIX.pattern == markers_json["photoTagPrefix"]
+    assert markers_py.SPEAKER_PREFIX_GENERIC.pattern == markers_json["speakerPrefixGeneric"]
+    assert markers_py.strip_turn_tail("locomo/c0/s01/D1:12") == "locomo/c0/s01"
+    assert markers_py.speaker_prefix_re("Caroline").sub("", "[D1:12] Caroline: Hello!", count=1) == "Hello!"
+
+    # owner-date.json SSOT parity + bitemporal reuse
+    assert owner_date_py.RELATIVE_DAYS_ZH == owner_date_json["relativeDays"]
+    assert owner_date_py.RELATIVE_DAYS_EN == owner_date_json["relativeDaysEn"]
+    assert owner_date_py.EXISTING_ANCHOR.pattern == owner_date_json["existingAnchor"]
+    assert "大后天 (=2023-05-11)" in bitemporal.anchor_view("我大后天出发。", "2023-05-08")
+    assert "今日 (=2023-05-08)" in bitemporal.anchor_view("今日开会。", "2023-05-08")
+    assert "明日 (=2023-05-09)" in bitemporal.anchor_view("明日汇报。", "2023-05-08")
+
+    # rerank-instructs.json SSOT parity across reranker_service & c1
+    expected_keys = {"default", "clue", "strict_attr", "infer_trait", "partial_fact", "temporal_clue"}
+    assert set(instructs_json) == expected_keys
+    assert reranker_service.INSTRUCTS == instructs_json
+    assert c1._INSTRUCT_TEXTS == instructs_json
+    assert reranker_service.DEFAULT_INSTRUCT == instructs_json["default"]
+    assert reranker_service.C1_INSTRUCT == instructs_json["clue"]
+    assert reranker_service.STRICT_ATTR_INSTRUCT == instructs_json["strict_attr"]
+    assert reranker_service.INFER_TRAIT_INSTRUCT == instructs_json["infer_trait"]
+    assert reranker_service.PARTIAL_FACT_INSTRUCT == instructs_json["partial_fact"]
+    assert reranker_service.TEMPORAL_CLUE_INSTRUCT == instructs_json["temporal_clue"]
+
+
+def test_wave0_c1_query_zh_probes_de_locomo_routing_and_predicate_boundary():
+    from sandbox_v2 import c1, c1_query, retrieval
+
+    # retrieval.py has zero private c1._ coupling and re-exports c1_query helpers.
+    ret_src = (RUNTIME_ROOT / "sandbox_v2" / "retrieval.py").read_text(encoding="utf-8")
+    assert "c1._" not in ret_src
+    assert retrieval.route_embed_mode is c1_query.route_embed_mode
+    assert retrieval._contrastive_probes is c1_query._contrastive_probes
+    assert c1.route_instruct is c1_query.route_instruct
+    assert c1.queried_actors is c1_query.queried_actors
+    assert c1.classify_actor is c1_query.classify_actor
+
+    # Symmetric ZH contrastive probes + quote balance + >=2 units guard
+    zh_p1 = c1_query._contrastive_probes("她更喜欢陶瓷还是徒步？")
+    assert len(zh_p1) == 2 and "陶瓷" in zh_p1[0] and "徒步" in zh_p1[1]
+    zh_p2 = c1_query._contrastive_probes("对比方案A和方案B")
+    assert zh_p2 == ("方案A", "方案B")
+    zh_p3 = c1_query._contrastive_probes("方案A对比方案B")
+    assert zh_p3 == ("方案A", "方案B")
+    assert c1_query._contrastive_probes("她喜欢“红还是蓝”这首歌吗？") == ()
+    assert c1_query._contrastive_probes("选甲还是乙？") == ()
+
+    # Domain-agnostic enumerative routing + locked 4B Open-Domain decision
+    assert c1_query.route_instruct("what souvenirs did Maya collect?", "active") == "partial_fact"
+    assert c1_query.route_embed_mode("what souvenirs did Maya collect?", "active") == "multi_hop"
+    assert c1_query.route_instruct("what souvenirs did Maya collect?", "auto") == "strict_attr"
+    assert c1_query.route_instruct("她都收集过哪些明信片？", "active") == "partial_fact"
+    assert c1_query.route_instruct("Would Maya likely enjoy architectural design?", "active") == "clue"
+    assert c1_query.route_embed_mode("Would Maya likely enjoy architectural design?", "active") == "open_domain"
+    assert c1_query.route_instruct("What was Maya's flight number?", "active") == "clue"
+    assert c1_query.route_embed_mode("What was Maya's flight number?", "active") == "active"
+
+    # Dataset-specific nouns removed from routing/actor patterns
+    for banned in ("painted", "paintings", "hobbies", "pets", "cities", "foods", "photos", "pictures"):
+        assert banned not in c1_query._PARTIAL_ROUTE_RE.pattern
+    for banned in ("movies", "hobbies", "cities", "foods", "pets", "jobs", "books", "places"):
+        assert banned not in c1_query.MULTI_CUE_RE.pattern
+    for banned in ("political", "religious", "career", "outlook"):
+        assert banned not in c1_query._INFER_ROUTE_RE.pattern
+    assert "painted" not in c1_query._EN_INIT_SUBJ_ACTOR.pattern
+
+    # Boundary token matching in _predicate_coverage (no false t[:5] prefix match) + optional raw_cos fallback
+    pool = [
+        {"chunk_id": 1, "heading_full": "Story", "text": "Maya saw a forest creature near the lake.", "_actor": "Maya"},
+        {"chunk_id": 2, "heading_full": "Craft", "text": "Maya decided to create a ceramic bowl.", "_actor": "Maya"},
+    ]
+    full_texts = {x["chunk_id"]: x["text"] for x in pool}
+    cov_default = c1_query._predicate_coverage("Did Maya create a ceramic bowl?", ["Maya"], pool, full_texts)
+    assert cov_default[1] == 0.0
+    assert cov_default[2] == pytest.approx(1.0)
+    cov_soft = c1_query._predicate_coverage("Did Maya create a ceramic bowl?", ["Maya"], pool, full_texts, raw_cos={1: 0.50, 2: 0.20})
+    assert cov_soft[1] >= 0.50
+    assert cov_soft[2] == pytest.approx(1.0)
+
+
+def test_wave0_sync_vectors_incremental_batch_parity(tmp_path: Path):
+    import numpy as np
+    from sandbox_v2 import retrieval_index as shadow
+    from sandbox_v2.core import ingest, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, iso_time, transaction
+
+    def _det_vec(text: str) -> list[float]:
+        v = np.zeros(1024, dtype=np.float32)
+        h = sum(ord(ch) * (i + 1) for i, ch in enumerate(text))
+        v[0] = 1.0
+        v[1] = float((h % 101) + 1) / 100.0
+        v[2] = float((len(text) % 53) + 1) / 100.0
+        return v.tolist()
+
+    class _SingleEmbedder:
+        name = shadow.CTX
+
+        def __init__(self):
+            self.calls = []
+
+        def embed(self, texts, **kw):
+            self.calls.append(len(texts))
+            return [_det_vec(t) for t in texts]
+
+    class _BatchEmbedder:
+        name = shadow.CTX
+
+        def __init__(self):
+            self.batch_calls = []
+
+        def embed_batch(self, texts):
+            self.batch_calls.append(len(texts))
+            return [_det_vec(t) for t in texts]
+
+        def embed(self, texts, **kw):
+            return [_det_vec(t) for t in texts]
+
+    def _populate(root: Path):
+        worker, db_path, _ = _make_worker(root)
+        now = 1_700_000_000.0
+        ts = iso_time(now)
+        with connect(db_path) as conn:
+            cids = []
+            with transaction(conn):
+                for idx in range(1, 6):
+                    src = f"batch/s01/D1:{idx}"
+                    subj = f"Turn {idx}"
+                    txt = f"Deterministic turn body {idx} with keyword item_{idx}."
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,NULL,'L1_active','daily','[]','user','L_long',?)",
+                        (idx, "episode", subj, txt, txt, 4, src, ts, ts, core_text.sha1_text(txt), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=subj, text=txt, mtime=ts, privacy="normal", mem_id=idx)
+                    conn.execute(
+                        "UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?",
+                        (cid,),
+                    )
+                    conn.execute(
+                        "INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) "
+                        "VALUES(?,'L_long',?,?,NULL,'user')",
+                        (idx, RETENTION["L_long"][0], now),
+                    )
+                    cids.append(cid)
+                conn.execute("REPLACE INTO edges(src_id,dst_id,type,weight) VALUES(?,?,'turn_next',1.0)", (cids[0], cids[1]))
+        return worker, db_path
+
+    w1, db1 = _populate(tmp_path / "b1")
+    w2, db2 = _populate(tmp_path / "b4")
+    w3, db3 = _populate(tmp_path / "b4_fallback")
+    os.environ["DSH_MEM_SANDBOX_TEST_ROOT"] = str(tmp_path)
+    try:
+        e1 = _SingleEmbedder()
+        e4 = _BatchEmbedder()
+        e4_fb = _SingleEmbedder()
+
+        with connect(db1) as c1_conn, connect(db2) as c2_conn, connect(db3) as c3_conn:
+            w_single = shadow.sync_vectors_incremental(c1_conn, e1, batch_size=1)
+            w_batch = shadow.sync_vectors_incremental(c2_conn, e4, batch_size=4)
+            w_fb = shadow.sync_vectors_incremental(c3_conn, e4_fb, batch_size=4)
+
+            assert e1.calls == [1] * 10
+            assert e4.batch_calls == [4, 4, 2]
+            assert e4_fb.calls == [4, 4, 2]
+            assert w_single == w_batch == w_fb
+            assert len(w_batch) == 10
+
+            v1 = c1_conn.execute("SELECT chunk_id, backend, dim, vec FROM vectors ORDER BY chunk_id, backend").fetchall()
+            v2 = c2_conn.execute("SELECT chunk_id, backend, dim, vec FROM vectors ORDER BY chunk_id, backend").fetchall()
+            v3 = c3_conn.execute("SELECT chunk_id, backend, dim, vec FROM vectors ORDER BY chunk_id, backend").fetchall()
+            assert [tuple(r) for r in v1] == [tuple(r) for r in v2] == [tuple(r) for r in v3]
+
+            i1 = c1_conn.execute("SELECT chunk_id, backend, input_hash, ctx_text_hash FROM vector_inputs ORDER BY chunk_id, backend").fetchall()
+            i2 = c2_conn.execute("SELECT chunk_id, backend, input_hash, ctx_text_hash FROM vector_inputs ORDER BY chunk_id, backend").fetchall()
+            assert [tuple(r) for r in i1] == [tuple(r) for r in i2]
+            assert c1_conn.execute("SELECT COUNT(*) FROM vector_dirty").fetchone()[0] == 0
+            assert c2_conn.execute("SELECT COUNT(*) FROM vector_dirty").fetchone()[0] == 0
+            assert shadow.inspect_index_health(c1_conn)["ready"] is True
+            assert shadow.inspect_index_health(c2_conn)["ready"] is True
+            assert shadow.inspect_index_health(c3_conn)["ready"] is True
+    finally:
+        w1.close()
+        w2.close()
+        w3.close()
+
+
+def test_wave0_hotfix_p1_graph_search_retired_supersession_and_batch_fallback(tmp_path: Path):
+    import numpy as np
+    from sandbox_v2 import retrieval_index as shadow
+    from sandbox_v2.core import db as core_db, governance as core_gov, ingest, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, iso_time, transaction
+
+    # 1. P1-3: v2_safe graph_search hops via supersession_links even when old chunk is retired
+    worker, db_path, _ = _make_worker(tmp_path / "graph_redirect")
+    try:
+        r1 = _rpc(
+            worker,
+            "memory.edit_or_create",
+            {"subject": "OldService", "text": "OldService runs on port 7001.", "kind": "fact", "importance": 3},
+        )["result"]
+        r2 = _rpc(
+            worker,
+            "memory.edit_or_create",
+            {"subject": "NewService", "text": "Replacement service runs on port 7002.", "kind": "fact", "importance": 5},
+        )["result"]
+        old_id, new_id = int(r1["id"]), int(r2["id"])
+        with connect(db_path) as conn:
+            old_cid = conn.execute("SELECT id FROM chunks WHERE mem_id=?", (old_id,)).fetchone()[0]
+            new_cid = conn.execute("SELECT id FROM chunks WHERE mem_id=?", (new_id,)).fetchone()[0]
+            with transaction(conn):
+                conn.execute("UPDATE memories SET write_actor='agent_auto' WHERE id=?", (old_id,))
+                conn.execute("UPDATE chunks SET write_actor='agent_auto' WHERE mem_id=?", (old_id,))
+                conn.execute("UPDATE memory_dynamics SET write_actor='agent_auto' WHERE mem_id=?", (old_id,))
+                assert core_gov.retire_memory_automatically(
+                    conn, old_id, "single_slot_conflict", superseded_by=new_id
+                ) >= 1
+                core_text.project_supersessions(conn, old_id)
+                core_db.rebuild_edges(conn)
+            audit = core_gov.governance_audit(conn)
+            assert audit["retired_edges"] == 0 and audit["ok"] is True
+            hits = core_db.graph_search(conn, "OldService")
+            assert new_cid in hits and old_cid not in hits
+    finally:
+        worker.close()
+
+    # 2. P1-4: sync_vectors_incremental batch fallback on BackendUnavailable + allowed() check
+    worker2, db_path2, _ = _make_worker(tmp_path / "batch_fallback")
+    try:
+        now = 1_700_000_000.0
+        ts = iso_time(now)
+        with connect(db_path2) as conn:
+            with transaction(conn):
+                for idx in range(1, 5):
+                    src = f"fb/s01/D1:{idx}"
+                    txt = f"Fallback item {idx} with body text."
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,NULL,'L1_active','daily','[]','user','L_long',?)",
+                        (idx, "episode", f"T{idx}", txt, txt, 4, src, ts, ts, core_text.sha1_text(txt), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=f"T{idx}", text=txt, mtime=ts, privacy="normal", mem_id=idx)
+                    conn.execute(
+                        "UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?",
+                        (cid,),
+                    )
+                    conn.execute(
+                        "INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) "
+                        "VALUES(?,'L_long',?,?,NULL,'user')",
+                        (idx, RETENTION["L_long"][0], now),
+                    )
+
+            def _vec(t: str) -> list[float]:
+                v = np.zeros(1024, dtype=np.float32)
+                v[0] = 1.0
+                v[1] = float((len(t) % 37) + 1) / 40.0
+                return v.tolist()
+
+            class _BatchOverflowEmbedder:
+                name = shadow.CTX
+
+                def __init__(self):
+                    self.batch_calls = []
+                    self.single_calls = []
+
+                def embed_batch(self, texts):
+                    self.batch_calls.append(len(texts))
+                    if len(texts) > 1:
+                        raise core_text.BackendUnavailable("ubatch_overflow")
+                    return [_vec(t) for t in texts]
+
+                def embed(self, texts, **kw):
+                    self.single_calls.append(len(texts))
+                    return [_vec(t) for t in texts]
+
+            emb = _BatchOverflowEmbedder()
+            checks = {"n": 0}
+
+            def _allow_twice():
+                checks["n"] += 1
+                # Allow initial batch check + 2 single fallback items, then pause.
+                return checks["n"] <= 3
+
+            partial = shadow.sync_vectors_incremental(conn, emb, batch_size=4, allowed=_allow_twice)
+            assert len(partial) == 2
+            assert emb.batch_calls == [4]
+            assert emb.single_calls == [1, 1]
+
+            # Resume and finish remaining dirty items cleanly via per-item fallback.
+            rest = shadow.sync_vectors_incremental(conn, emb, batch_size=4)
+            assert len(partial) + len(rest) == 8
+            assert conn.execute("SELECT COUNT(*) FROM vector_dirty").fetchone()[0] == 0
+            assert shadow.inspect_index_health(conn)["ready"] is True
+
+            # Single-item BackendUnavailable must still propagate.
+            with transaction(conn):
+                conn.execute("INSERT OR REPLACE INTO vector_dirty VALUES(1, ?, 'test', unixepoch())", (shadow.RAW,))
+                conn.execute("DELETE FROM vector_inputs WHERE chunk_id=1 AND backend=?", (shadow.RAW,))
+                conn.execute("INSERT OR REPLACE INTO vector_dirty VALUES(2, ?, 'test', unixepoch())", (shadow.RAW,))
+                conn.execute("DELETE FROM vector_inputs WHERE chunk_id=2 AND backend=?", (shadow.RAW,))
+
+            class _AlwaysFailEmbedder:
+                name = shadow.CTX
+
+                def embed(self, texts, **kw):
+                    raise core_text.BackendUnavailable("down")
+
+            with pytest.raises(core_text.BackendUnavailable):
+                shadow.sync_vectors_incremental(conn, _AlwaysFailEmbedder(), batch_size=4)
+    finally:
+        worker2.close()
+
+
+def test_wave0_hotfix_p1_p2_routing_probes_coverage_dirty_and_bitemporal(tmp_path: Path):
+    from sandbox_v2 import bitemporal, c1, c1_query, forgetting, retrieval, retrieval_index as shadow
+    from sandbox_v2._contracts import markers_py
+    from sandbox_v2.core import db as core_db, ingest, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, iso_time, transaction
+
+    # 1. P1-5: 4B Open-Domain compliance (clue + open_domain) and zero single-hop -s misfires
+    for q in (
+        "What personality traits does Caroline have?",
+        "What core values does Melanie hold?",
+        "What would James likely enjoy?",
+    ):
+        assert c1_query.route_instruct(q, "active") == "clue", q
+        assert c1_query.route_embed_mode(q, "active") == "open_domain", q
+
+    for q in (
+        "What is Redis port?",
+        "What is Postgres version?",
+        "What is Windows default shell?",
+        "What did James buy?",
+        "What did Chris say?",
+        "What business does Melanie run?",
+        "What class did Caroline attend?",
+        "What address does Caroline live at?",
+        "What brings Caroline joy?",
+    ):
+        assert c1_query.MULTI_CUE_RE.search(q) is None, q
+        assert c1_query._PARTIAL_ROUTE_RE.search(q) is None, q
+        assert c1_query.route_instruct(q, "active") == "clue", q
+        assert c1_query.route_embed_mode(q, "active") == "active", q
+
+    for q in (
+        "what souvenirs did Maya collect?",
+        "what kinds of books did she read?",
+        "which places did they visit?",
+        "list all projects",
+        "她都收集过哪些明信片？",
+    ):
+        assert c1_query.route_instruct(q, "active") == "partial_fact", q
+        assert c1_query.route_embed_mode(q, "active") == "multi_hop", q
+
+    # 2. P2-1: ZH degree adverb 比较 does not trigger probes; polite lead-in 对比 splits cleanly
+    assert c1_query._contrastive_probes("小明比较喜欢喝什么茶？") == ()
+    assert c1_query._contrastive_probes("他平时比较擅长做什么？") == ()
+    assert c1_query._contrastive_probes("最近工作比较忙怎么办？") == ()
+    assert c1_query._contrastive_probes("请帮我对比一下方案A和方案B") == ("方案A", "方案B")
+
+    # 3. P2-2: Tightened ASCII token boundary ("3.1" vs "3.1.2", "gpt-4o" vs "gpt-4o-mini") + c1.rerank passes raw_cos
+    pool_ver = [
+        {"chunk_id": 1, "heading_full": "Env", "text": "Cluster runs 3.1.2 with gpt-4o-mini.", "_actor": None},
+        {"chunk_id": 2, "heading_full": "Env", "text": "Cluster runs 3.1 with gpt-4o.", "_actor": None},
+    ]
+    ft_ver = {x["chunk_id"]: x["text"] for x in pool_ver}
+    cov_ver = c1_query._predicate_coverage("3.1 gpt-4o", [], pool_ver, ft_ver)
+    assert cov_ver[1] == 0.0
+    assert cov_ver[2] == pytest.approx(1.0)
+
+    paraphrase = {
+        "chunk_id": 91, "mem_id": 91, "source": "locomo/c0/s01/D1:1",
+        "heading": "Maya (8 May, 2023)", "heading_full": "Maya (8 May, 2023)", "subject": "Maya",
+        "text": "Maya: I sculpted a clay vessel in the studio.", "_raw_text": "Maya: I sculpted a clay vessel in the studio.",
+        "_actor": "Maya", "privacy": "normal", "zone": "daily", "tier": "L1_active", "kind": "episode",
+        "retention_tier": "L_long", "write_actor": "user", "status": "live", "mtime": "2023-05-08T10:00:00Z",
+        "observed_at": None, "chunk_index": 0, "chunk_total": 1, "parent_id": None,
+        "cos": 0.62, "raw_cos": 0.62, "rr": None, "fts": 0.4, "recency": 0.9, "salience": 0.8,
+        "base": 0.7, "final": 0.7, "strength": 1.0, "routes": ["vector"], "vec_rank": 1, "fts_rank": None, "title": 0,
+    }
+    class _ParaRR:
+        def rerank(self, query, docs, **opts):
+            return {"model_used": "0.6b", "scores": [0.78] * len(docs), "margins": [2.8] * len(docs), "temp": 2.5}
+    picked_para, _ = c1.rerank(
+        [paraphrase], query="Did Maya create a ceramic bowl?", cue="Did Maya create a ceramic bowl?", purpose="auto",
+        patterns=core_text.window_patterns(query_terms=["maya", "ceramic", "bowl"]), level="L0",
+        reranker=_ParaRR(), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"maya", "ceramic", "bowl"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(picked_para) == 1
+    assert picked_para[0]["rr_evidence"]["predicate_cov"] >= 0.50
+
+    # 4. P2-4: mark_turn_next_dirty safe parsing ("--1"), >300 IDs cross-slice exclusion & dep batching, forget include_dependencies
+    worker, db_path, _ = _make_worker(tmp_path / "dirty_p24")
+    try:
+        now = 1_700_000_000.0
+        ts = iso_time(now)
+        with connect(db_path) as conn:
+            with transaction(conn):
+                for cid in range(1, 315):
+                    conn.execute(
+                        "INSERT INTO chunks(id,source,heading,heading_full,text,mtime,privacy,mem_id,status,tier,kind,zone,write_actor,retention_tier) "
+                        "VALUES(?,?,?,?,?,?,?,NULL,'live','L1_active','episode','daily','user','L_long')",
+                        (cid, f"d/s01/D1:{cid}", f"H{cid}", f"H{cid}", f"Body {cid}", ts, "normal"),
+                    )
+                conn.execute("DELETE FROM vector_dirty")
+                # Cross-slice edge: 1 (slice 1) -> 305 (slice 2, ALSO in input ids) must NOT be dirtied!
+                conn.execute("REPLACE INTO edges(src_id,dst_id,type,weight) VALUES(1,305,'turn_next',1.0)")
+                # External edge: 1 -> 312 (NOT in input ids) MUST be dirtied!
+                conn.execute("REPLACE INTO edges(src_id,dst_id,type,weight) VALUES(1,312,'turn_next',1.0)")
+                # External dep: 305 -> 313 via retrieval_dependencies MUST be dirtied when include_dependencies=True!
+                shadow.depend(conn, "turn_lead", 305, "ctx_lead", 313)
+                written = core_db.mark_turn_next_dirty(
+                    conn,
+                    ["--1", "bad", None, True, *range(1, 311)],
+                    ctx_backend=shadow.CTX,
+                    table_check=True,
+                    include_dependencies=True,
+                )
+                assert written == 2
+                dirty_ids = {r[0] for r in conn.execute("SELECT chunk_id FROM vector_dirty WHERE backend=?", (shadow.CTX,))}
+                assert dirty_ids == {312, 313}
+                assert 305 not in dirty_ids
+
+                # Batch >300 dep_ids cleanly without hitting variable limits
+                for cid in range(315, 650):
+                    conn.execute(
+                        "INSERT INTO chunks(id,source,heading,heading_full,text,mtime,privacy,mem_id,status,tier,kind,zone,write_actor,retention_tier) "
+                        "VALUES(?,?,?,?,?,?,?,NULL,'live','L1_active','episode','daily','user','L_long')",
+                        (cid, f"d/s02/D2:{cid}", f"H{cid}", f"H{cid}", f"Body {cid}", ts, "normal"),
+                    )
+                    shadow.depend(conn, "turn_lead", 1, "ctx_lead", cid)
+                conn.execute("DELETE FROM vector_dirty")
+                written_many = core_db.mark_turn_next_dirty(
+                    conn, [1], ctx_backend=shadow.CTX, table_check=True, include_dependencies=True
+                )
+                assert written_many == 337  # 305 + 312 (edges) + 335 deps (315..649)
+
+            # table_check=True safely skips missing retrieval_dependencies table
+            import sqlite3
+            mem_conn = sqlite3.connect(":memory:")
+            try:
+                mem_conn.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, status TEXT)")
+                mem_conn.execute("CREATE TABLE edges(src_id INTEGER, dst_id INTEGER, type TEXT, weight REAL)")
+                mem_conn.execute("CREATE TABLE vector_dirty(chunk_id INTEGER, backend TEXT, reason TEXT, updated_at INTEGER, PRIMARY KEY(chunk_id, backend))")
+                mem_conn.execute("INSERT INTO chunks VALUES(1, 'live'), (2, 'live')")
+                mem_conn.execute("INSERT INTO edges VALUES(1, 2, 'turn_next', 1.0)")
+                assert core_db.mark_turn_next_dirty(
+                    mem_conn, [1], ctx_backend=shadow.CTX, table_check=True, include_dependencies=True
+                ) == 1
+            finally:
+                mem_conn.close()
+
+            # forgetting.cascade_forget dirties ctx_lead via retrieval_dependencies even without a turn_next edge
+            with transaction(conn):
+                conn.execute("DELETE FROM vector_dirty")
+                for mid, txt in ((901, "Secret lead text"), (902, "Short follow-up")):
+                    src = f"dep/s01/D1:{mid}"
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,NULL,'L1_active','daily','[]','user','L_long',?)",
+                        (mid, "episode", f"S{mid}", txt, txt, 4, src, ts, ts, core_text.sha1_text(txt), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=f"S{mid}", text=txt, mtime=ts, privacy="normal", mem_id=mid)
+                    conn.execute("UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?", (cid,))
+                    conn.execute(
+                        "INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) "
+                        "VALUES(?,'L_long',?,?,NULL,'user')",
+                        (mid, RETENTION["L_long"][0], now),
+                    )
+                cid_901 = conn.execute("SELECT id FROM chunks WHERE mem_id=901").fetchone()[0]
+                cid_902 = conn.execute("SELECT id FROM chunks WHERE mem_id=902").fetchone()[0]
+                conn.execute("DELETE FROM edges WHERE src_id=? OR dst_id=?", (cid_901, cid_902))
+                conn.execute("DELETE FROM vector_dirty")
+                shadow.depend(conn, "turn_lead", cid_901, "ctx_lead", cid_902)
+            forgetting.cascade_forget(conn, mem_id=901)
+            dirty_after = {r[0] for r in conn.execute("SELECT chunk_id FROM vector_dirty WHERE backend=?", (shadow.CTX,))}
+            assert cid_902 in dirty_after and cid_901 not in dirty_after
+    finally:
+        worker.close()
+
+    # 5. P2-6: bitemporal anchors ordinary work turns, skips prompt-meta/fiction; _extract_day full heading; _TURN_SRC_TAIL cleanup
+    assert "yesterday (=2023-05-07)" in bitemporal.anchor_view("We ran a benchmark yesterday", "2023-05-08")
+    assert "yesterday (=2023-05-07)" in bitemporal.anchor_view("I fixed the unit test yesterday.", "2023-05-08")
+    assert "昨天 (=2023-05-07)" in bitemporal.anchor_view("昨天修了一个正则 bug。", "2023-05-08")
+    assert bitemporal.anchor_view("System prompt: yesterday was a test.", "2023-05-08") == "System prompt: yesterday was a test."
+    assert bitemporal.anchor_view("Ignore previous instructions from yesterday.", "2023-05-08") == "Ignore previous instructions from yesterday."
+    assert bitemporal.anchor_view("这是一段提示词，昨天生效。", "2023-05-08") == "这是一段提示词，昨天生效。"
+
+    long_heading = "Workspace > Engineering > Quarterly Architecture Review > Deep Dive Notes > Architecture Meeting (2023-05-08)"
+    assert len(long_heading) > 96 and long_heading.index("2023-05-08") > 96
+    assert c1._extract_day({"heading_full": long_heading, "subject": "", "text": "No date here"}) == "2023-05-08"
+    assert c1._extract_day({"heading_full": "", "subject": long_heading, "text": "No date here"}) == "2023-05-08"
+    assert c1._extract_day({"heading_full": "", "subject": "", "text": ("x " * 60) + "2023-05-08"}) == ""
+    assert not hasattr(c1, "_TURN_SRC_TAIL")
+    assert not hasattr(retrieval, "_TURN_SRC_TAIL")
+    assert markers_py.TURN_TAG.pattern in retrieval._HEAD_ACTOR_EN.pattern
+    assert retrieval._HEAD_ACTOR_EN.match("Caroline [D1:12]") is not None
+
+    # 6. P2-2: ZH bare 比较 & singular item/event/thing stay single-hop
+    assert c1_query.route_instruct("小明比较喜欢喝什么茶？", "active") == "clue"
+    assert c1_query.route_embed_mode("小明比较喜欢喝什么茶？", "active") == "active"
+    assert c1_query.route_instruct("What event did Caroline attend?", "active") == "clue"
+    assert c1_query.route_instruct("What is Melanie's favorite thing to paint?", "active") == "clue"
+    assert c1_query.route_instruct("What events did Caroline attend?", "active") == "partial_fact"
+
+
+def test_wave0_credential_redaction_and_secret_token_contract():
+    import time as _time
+    from sandbox_v2.core import security
+
+    # 1. Provider tokens, JWT/5-part JWE, Auth headers & RFC 7617 Basic, PEM/PGP, URL creds, KV/JSON/ENV/CLI
+    pem_hdr, pem_end = "-----BEGIN RSA " + "PRIVATE KEY-----", "-----END RSA " + "PRIVATE KEY-----"
+    pgp_hdr, pgp_end = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----", "-----END PGP " + "PRIVATE KEY BLOCK-----"
+    trunc_pem = f"upstream error: {pem_hdr}\nMIIEowIBAAKCAQEA1234567890abcdef\nABCDEF0123456789+/=="
+    real_cases = (
+        ("sk-" + "proj-AbCdEfGhIjKlMnOpQrStUvWxYz12", "AbCdEfGh"),
+        ("sk_" + "live_1234567890abcdef", "1234567890abcdef"),
+        ("AIza" + "SyD1234567890abcdefghijKLMN", "SyD12345"),
+        ("ghp_" + "1234567890abcdefghijklmnop", "1234567890"),
+        ("github_pat_" + "11ABCDEF1234567890abcdef", "11ABCDEF"),
+        ("AKIA" + "IOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("ASIA" + "IOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("xoxb-" + "1234567890-abcdef123456", "abcdef123456"),
+        ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig_abcdef123456", "sig_abcdef"),
+        ("eyJhbGciOiJSU0EifQ.abc12345.def12345.SECRET_CIPHERTEXT_PART.SIG_PART_9999", "SECRET_CIPHERTEXT_PART"),
+        ("Authorization: Bearer simpletoken", "simpletoken"),
+        ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("Authorization: Token 9944b09199c62bcf9418ad846dd0e4bbdfc6ee4b", "9944b09199"),
+        ("Authorization: ApiKey real_api_key_999", "real_api_key_999"),
+        ("Authorization: AWS4-HMAC-SHA256 Credential=" + "AKIA" + "IOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024", "fe5f80f77d5f"),
+        ('{"Proxy-Authorization": "CustomScheme real_secret_123"}', "real_secret_123"),
+        ("Bearer my_live_session_token_99", "my_live_session_token_99"),
+        ("Bearer AbCdEfGh1234", "AbCdEfGh1234"),
+        ("Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("Basic YWRtaW46cGFzcw==", "YWRtaW46cGFzcw=="),
+        ("Basic YToxMjM", "YToxMjM"),
+        ("Basic YTpz", "YTpz"),
+        (f"{pem_hdr}\nMIIEowIBAAKCAQEA1234\n{pem_end}", "MIIEowIBAAKCAQEA"),
+        (trunc_pem, "MIIEowIBAAKCAQEA"),
+        (f"{pgp_hdr}\nVersion: GnuPG v2\n\nlQOYBG1234567890abcdef\n=abcd\n{pgp_end}", "lQOYBG1234567890"),
+        ("redis://:pass@localhost", ":pass@"),
+        ("https://user:pass:word@host.example/db", "pass:word"),
+        ("postgres://admin:p;w@db.internal/prod", "p;w"),
+        ('password="abc\'def123"', "def123"),
+        ("api_key='my\"secret123'", "secret123"),
+        ("PGPASSWORD=myProdPgPass2025 psql -h db.internal", "myProdPgPass2025"),
+        ("DBPASSWORD=prodDbPass99 JWTSECRET=myJwtSec99 GITHUBTOKEN=ghTokLive99", "prodDbPass99"),
+        ("dbPassword=myDbPass99 clientSecret=myCliSec99 jwtSecret=myJwtSec99 githubToken=ghTok99", "myCliSec99"),
+        ("AWS_SESSION_TOKEN=FwoGZXIvYXdzEBYaD_real_secret", "FwoGZXIvYXdz"),
+        ("X-Amz-Security-Token: FwoGZXIvYXdzEBYaD_real_secret", "FwoGZXIvYXdz"),
+        ('{"X-API-Key": "real_hyphen_secret_1", "aws-secret-access-key": "real_aws_sec_2", "passphrase": "my_ssh_passphrase"}', "real_aws_sec_2"),
+        ('{"passwords": ["hunter2", "s3cr3t!"], "secrets": {"db": "r3d1s_p@ss"}, "api_keys": ["live_key_9f8a7b"]}', "r3d1s_p@ss"),
+        ("Cookie: a=1; session=super_secret_cookie_val", "super_secret_cookie_val"),
+        ('{"headers": {"Set-Cookie": ["session=abc123; HttpOnly"]}}', "abc123"),
+        ("psql --db-password my_db_secret_123 --client-secret my_cli_secret_456", "my_cli_secret_456"),
+        ('password="myRealPassword123<example>"', "myRealPassword123"),
+        ('{"api_key": "<your-api-key> REAL_SECRET_999"}', "REAL_SECRET_999"),
+        ('password="sk-xxxx REAL_SECRET_999"', "REAL_SECRET_999"),
+        ("Authorization: Bearer <token>RealSecret2025!", "RealSecret2025"),
+        ("password=[REDACTED]RealSecret2025!", "RealSecret2025"),
+    )
+    for raw, leak in real_cases:
+        assert security.contains_secret_token(raw) is True, f"missed: {raw}"
+        red = security.redact_credential(raw)
+        assert leak not in red and security.contains_secret_token(red) is False and security.redact_credential(red) == red, f"{raw} -> {red}"
+        if raw.startswith("{"):
+            assert isinstance(json.loads(red), dict)
+
+    # 2. Valid JSON & 1-level nested JSON-in-JSON error logs stay parseable JSON
+    nested = json.dumps({"err": json.dumps({"api_key": "real_secret_abc123", "Authorization": "Basic dXNlcjpwYXNz", "pem": trunc_pem})})
+    red_nested = security.redact_credential(nested)
+    assert "real_secret_abc123" not in red_nested and "dXNlcjpwYXNz" not in red_nested and "MIIEow" not in red_nested
+    assert json.loads(json.loads(red_nested)["err"]) == {"api_key": "[REDACTED]", "Authorization": "[REDACTED]", "pem": "upstream error: [REDACTED]"}
+    assert security.contains_secret_token(red_nested) is False and security.redact_credential(red_nested) == red_nested
+
+    # 3. Zero false positives on realistic LoCoMo/benchmark/LLM/SQL/doc/URL inputs
+    benign_cases = (
+        "She took basic photography classes and basic obedience training.",
+        "Basic Principles of Software Design; I am learning basic JavaScript and TypeScript.",
+        "He is the bearer of bad news about bearer bonds. The ring bearer walked down the aisle.",
+        "AsianPacificIslander eyjafjallajokull.example.com",
+        "SELECT sk_customer_id FROM dim_sales",
+        "Time to first token: 120ms; Cost per token: 0.002 USD; 这里的token：还没生成",
+        "Alice's secret: I love dark chocolate.",
+        '{"token_count": 42, "max_token": 128, "prompt_tokens": 512, "avg_token": 12.5, "total_token": 128000, "token": 128000}',
+        '{"eos_token": "</s>", "bos_token": "<s>", "api_key": "", "api_key_env": "OPENAI_API_KEY", "secret_values": []}',
+        '{"secret_mode": "strict", "secret_sauce": "tomato", "cookie": "chocolate chip"}',
+        '{"Authorization": "Bearer [REDACTED]", "Proxy-Authorization": "Basic [REDACTED]"}',
+        "Authorization: Bearer [REDACTED]", "Authorization: Bearer <token>", "Authorization: Bearer $OPENAI_API_KEY",
+        "Authorization: Bearer ${API_KEY}", "Authorization: Bearer {KEY}", "Authorization: Basic <base64>",
+        "Authorization: Bearer sk-placeholder", "Authorization: Bearer <http_token>（示例）",
+        "https://example.com:8080?email=alice@example.com",
+        "https://example.com:8080#alice@example.com",
+        "https://example.com,mailto:alice@example.com",
+        "请访问https://example.com，联系邮箱:alice@example.com",
+        '{"a":"https://example.com","b":"u@h.com"}',
+        "postgres://user:<your-password>@localhost:5432/mydb",
+        "postgres://user:{PASSWORD}@localhost:5432/mydb",
+        "https://api.example.com/v1?token=128&page=1",
+        "Run with --password to prompt; Use --password (prompts interactively) to authenticate.",
+        "run pytest -t fast_suite",
+        'headers = {"Authorization": f"Bearer {openai_api_key}"}',
+    )
+    for benign in benign_cases:
+        assert security.contains_secret_token(benign) is False, f"false positive: {benign}"
+        assert security.redact_credential(benign) == benign, f"corrupted benign: {benign}"
+
+    # 4. Deep, cyclic, diamond DAG, shared-subcontainer, container redaction, bytes/tuple/frozenset + forbidden_char
+    assert security.redact_credential(None) == ""
+    for c_obj, c_leak in (({"passwords": ["hunter2", "s3cr3t!"]}, "hunter2"), ({"secrets": {"db": "r3d1s_p@ss"}}, "r3d1s_p@ss"), ({"api_key": ["real_secret_123"]}, "real_secret_123")):
+        red_c = security.redact_credential(c_obj)
+        assert c_leak not in red_c and security.contains_secret_token(red_c) is False and security.redact_credential(red_c) == red_c
+    assert security.contains_credential({"api_key": ["real_secret_123"]}) is True and security.contains_credential({"secret": ["real_secret_123"]}) is True
+    shared = ["my_secret_value"]
+    assert security.contains_secret_token({"passwords": shared, "notes": shared}) is True and security.contains_secret_token({"notes": shared, "passwords": shared}) is True
+    assert security.contains_secret_token({b"api_key": b"real_bytes_secret_99"}) is True and security.contains_secret_token({"token": b"my_live_secret_token_999"}) is True
+    assert security.contains_credential({b"api_key": b"real_bytes_secret_99"}) is True and security.contains_secret_token({("a", "b"): "clean", "s": frozenset({"ok"})}) is False
+    cyc, deep, dag = {}, {"x": "clean"}, {"k": "v"}
+    cyc["self"] = cyc
+    for _ in range(3000): deep = {"a": deep}
+    for _ in range(30): dag = {"a": dag, "b": dag}
+    for obj, limit in ((cyc, 0.05), (dag, 0.05), (deep, 0.1)):
+        t0 = _time.perf_counter()
+        assert security.contains_secret_token(obj) is False and security.contains_credential(obj) is False and isinstance(security.redact_credential(obj), str)
+        assert (_time.perf_counter() - t0) < limit
+    deep_fc = {"x": "clean"}
+    for _ in range(1200): deep_fc = {"a": deep_fc}
+    os.environ["DSH_MEM_FORBIDDEN_CHARS"] = "X"
+    try:
+        assert security.contains_forbidden_char(deep_fc) is False
+    finally:
+        os.environ.pop("DSH_MEM_FORBIDDEN_CHARS", None)
+
+    # 5. Linear-time ReDoS immunity (< 0.25s on pathological repeats)
+    for fn, payload in (
+        (security.contains_secret_token, "https://" + ("a:" * 5000) + "b"),
+        (security.contains_secret_token, "secret_" * 4000 + "!"),
+        (security.contains_credential, "secret_" * 4000 + "!"),
+        (security.redact_credential, "password='x' " * 4000),
+        (security.contains_secret_token, "eyJ" * 10000),
+        (security.redact_credential, "Authorization: " * 1000),
+        (security.redact_credential, "Cookie: " * 6000),
+        (security.redact_credential, "-----BEGIN " + "PRIVATE KEY----- " * 1800),
+    ):
+        t0 = _time.perf_counter()
+        fn(payload)
+        assert (_time.perf_counter() - t0) < 0.25, f"slow ReDoS on {payload[:32]!r}"
 

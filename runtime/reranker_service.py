@@ -19,32 +19,14 @@ PREFIX = ('<|im_start|>system\nJudge whether the Document meets the requirements
           'and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n'
           '<|im_start|>user\n')
 SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
-DEFAULT_INSTRUCT = "Retrieve memory passages that answer the query or give the applicable rule."
-C1_INSTRUCT = "Retrieve passages about the same topic, including relevant examples, partial clues and related rules."
-STRICT_ATTR_INSTRUCT = (
-    "Answer yes only if the Document directly answers the Query "
-    "with the exact same person, entity, and specific aspect."
-)
-INFER_TRAIT_INSTRUCT = (
-    "Answer yes if the Document reveals tastes, values, habits, or goals "
-    "of the same person supporting this inference."
-)
-PARTIAL_FACT_INSTRUCT = (
-    "Answer yes if the Document adds even one item, photo clue, or fact "
-    "for the Query, even if other items are missing."
-)
-TEMPORAL_CLUE_INSTRUCT = (
-    "Answer yes if the Document dates the queried event, including "
-    "relative times tied to its header date or event order."
-)
-INSTRUCTS = {
-    "default": DEFAULT_INSTRUCT,
-    "clue": C1_INSTRUCT,
-    "strict_attr": STRICT_ATTR_INSTRUCT,
-    "infer_trait": INFER_TRAIT_INSTRUCT,
-    "partial_fact": PARTIAL_FACT_INSTRUCT,
-    "temporal_clue": TEMPORAL_CLUE_INSTRUCT,
-}
+_INSTRUCTS_PATH = Path(__file__).resolve().parent / "sandbox_v2" / "_contracts" / "rerank-instructs.json"
+INSTRUCTS = json.loads(_INSTRUCTS_PATH.read_text(encoding="utf-8"))
+DEFAULT_INSTRUCT = INSTRUCTS["default"]
+C1_INSTRUCT = INSTRUCTS["clue"]
+STRICT_ATTR_INSTRUCT = INSTRUCTS["strict_attr"]
+INFER_TRAIT_INSTRUCT = INSTRUCTS["infer_trait"]
+PARTIAL_FACT_INSTRUCT = INSTRUCTS["partial_fact"]
+TEMPORAL_CLUE_INSTRUCT = INSTRUCTS["temporal_clue"]
 
 TEMP = 2.5
 log = logging.getLogger(__name__)
