@@ -210,44 +210,71 @@ def fuse(item, w=.80):
     item["final"] = item["raw_final"]
 
 
-def _alg_score(x):
+def _alg_score(x, *, exclude_facet=False):
     return sum(
         w / (14 + x[k])
-        for w, k in ((0.45, "vec_prf_rank"), (0.35, "vec_perp_rank"), (0.20, "vec_diff_rank"))
-        if x.get(k)
+        for w, k in (
+            (0.45, "vec_prf_rank"),
+            (0.35, "vec_perp_rank"),
+            (0.20, "vec_diff_rank"),
+            (0.25, "vec_facet_rank"),
+            (0.30, "bridge_rank"),
+        )
+        if x.get(k) and not (exclude_facet and k == "vec_facet_rank")
     )
 
 
-def choose(candidates, successors, limit, preferred, *, query="", raw_vec_map=None, purpose="auto", q_actors=None):
+def _has_exp_rank(x):
+    return bool(
+        x.get("vec_perp_rank")
+        or x.get("vec_diff_rank")
+        or x.get("vec_facet_rank")
+        or x.get("bridge_rank")
+    )
+
+
+def choose(candidates, successors, limit, preferred, *, query="", raw_vec_map=None, purpose="auto",
+           q_actors=None, exclude_ids=None):
     rows = {x["chunk_id"]: x for x in candidates if not shell(x["text"])}
     if not rows or limit <= 0:
+        return []
+    excl = set(exclude_ids) if exclude_ids else set()
+    avail = {cid: x for cid, x in rows.items() if cid not in excl}
+    if not avail:
         return []
     for key in ("vec_rank", "fts_rank"):
         route = sorted((x for x in rows.values() if x.get(key)), key=lambda x: x[key])
         for i, x in enumerate(route, 1):
-            x[key] = i
+            if x["chunk_id"] not in excl:
+                x[key] = i
     replaced = {old for new, prior in successors.items() if new in rows for old in prior}
-    alg_map = {}
-    for cid, x in rows.items():
-        x["base"] = 13 * sum(w / (12 + x[k]) for w, k in ((.65, "vec_rank"), (.35, "fts_rank")) if x.get(k))
-        alg = min(0.35, 6.0 * _alg_score(x)) if purpose == "active" else 0.0
-        alg_map[cid] = alg
-        if alg > 0.0 and x["base"] == 0.0:
-            x["base"] = alg
-        x["superseded"] = cid in replaced
-        x["final"] = x["base"]
-        x.pop("actor_match", None)
-        x.pop("actor_mismatch", None)
     q_actors = (queried_actors(query) if q_actors is None else list(q_actors)) if (purpose == "active" and query) else []
     hard_conflict_ids = set()
+    for cid, x in avail.items():
+        x.pop("actor_match", None)
+        x.pop("actor_mismatch", None)
     if q_actors:
-        for cid, x in rows.items():
+        for cid, x in avail.items():
             cand_actor = x.get("_actor") if "_actor" in x else x.get("actor")
             am = classify_actor(q_actors, cand_actor, x.get("_raw_text") or x["text"])
             x["actor_match"] = am
             x["actor_mismatch"] = am in HARD_ACTOR_CONFLICTS
             if x["actor_mismatch"]:
                 hard_conflict_ids.add(cid)
+    alg_map = {}
+    for cid, x in avail.items():
+        x["base"] = 13 * sum(w / (12 + x[k]) for w, k in ((.65, "vec_rank"), (.35, "fts_rank")) if x.get(k))
+        if purpose == "active":
+            alg = min(0.35, 6.0 * _alg_score(x, exclude_facet=cid in hard_conflict_ids))
+            if q_actors and x.get("vec_facet_rank") and x.get("actor_match") in ("match_speaker", "match_3p_mention"):
+                alg = min(0.35, alg * 1.15)
+        else:
+            alg = 0.0
+        alg_map[cid] = alg
+        if alg > 0.0 and x["base"] == 0.0:
+            x["base"] = alg
+        x["superseded"] = cid in replaced
+        x["final"] = x["base"]
     multi_actor_first = bool(purpose == "active" and q_actors and MULTI_CUE_RE.search(query))
 
     def _fill_bucket(bucket_rows, selected, selected_ids, sess_cache, covered, q_weights, cov_map, cap=limit):
@@ -272,23 +299,23 @@ def choose(candidates, successors, limit, preferred, *, query="", raw_vec_map=No
             selected_ids.add(chosen["chunk_id"])
             covered.update(cov_map.get(chosen["chunk_id"], ()))
 
-    primary_rows = [x for cid, x in rows.items() if not (multi_actor_first and cid in hard_conflict_ids)]
-    conflict_rows = [x for cid, x in rows.items() if multi_actor_first and cid in hard_conflict_ids]
+    primary_rows = [x for cid, x in avail.items() if not (multi_actor_first and cid in hard_conflict_ids)]
+    conflict_rows = [x for cid, x in avail.items() if multi_actor_first and cid in hard_conflict_ids]
     ranked = sorted(primary_rows, key=lambda x: (-x["base"], x["chunk_id"]))
     reserved = [x for x in ranked if min(x.get("vec_rank") or 99, x.get("fts_rank") or 99) <= 3]
-    linked = [rows[k] for k in successors if k in rows and (not multi_actor_first or k not in hard_conflict_ids)]
-    special = [rows[preferred]] if preferred in rows and (not multi_actor_first or preferred not in hard_conflict_ids) else []
+    linked = [avail[k] for k in successors if k in avail and (not multi_actor_first or k not in hard_conflict_ids)]
+    special = [avail[preferred]] if preferred in avail and (not multi_actor_first or preferred not in hard_conflict_ids) else []
     selected = list({x["chunk_id"]: x for x in reserved + special + linked}.values())[:limit]
     selected_ids = {x["chunk_id"] for x in selected}
     if len(selected) < limit:
-        all_ranked = sorted(rows.values(), key=lambda x: (-x["base"], x["chunk_id"]))
+        all_ranked = sorted(avail.values(), key=lambda x: (-x["base"], x["chunk_id"]))
         q_weights, cov_map = _build_query_aspects(query, all_ranked)
         sess_cache = {id(x): _session_key(x) for x in all_ranked}
         covered = set()
         for x in selected:
             covered.update(cov_map.get(x["chunk_id"], ()))
         reserve_alg = 2 if (purpose == "active" and limit >= 8 and any(
-            (x.get("vec_perp_rank") or x.get("vec_diff_rank")) and x["chunk_id"] not in selected_ids
+            _has_exp_rank(x) and x["chunk_id"] not in selected_ids
             and x["chunk_id"] not in hard_conflict_ids and not x.get("superseded")
             for x in primary_rows
         )) else 0
@@ -300,7 +327,7 @@ def choose(candidates, successors, limit, preferred, *, query="", raw_vec_map=No
                 (
                     x for x in primary_rows
                     if x["chunk_id"] not in selected_ids
-                    and (x.get("vec_perp_rank") or x.get("vec_diff_rank"))
+                    and _has_exp_rank(x)
                     and alg_map.get(x["chunk_id"], 0.0) > 0.0
                     and x["chunk_id"] not in hard_conflict_ids
                     and not x.get("superseded")
@@ -327,7 +354,9 @@ def choose(candidates, successors, limit, preferred, *, query="", raw_vec_map=No
 
 
 def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, level, budget,
-                 preferred, successors, raw_vec_map, focus, literal_hit, conflict_order, conflicts):
+                 preferred, successors, raw_vec_map, focus, literal_hit, conflict_order, conflicts,
+                 offset=0, pass2_append_only=False):
+    eff_offset = offset if (purpose == "active" and isinstance(offset, int) and not isinstance(offset, bool) and offset > 0) else 0
     # Avoid letting a recent, similarly worded record displace an exact identifier.
     # Only break close ties within already authorized, reranked survivors.
     identifiers = {t.lower() for t in literals(query) if len(t) >= 4 and re.search("[a-z]", t, re.I)
@@ -344,12 +373,12 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
     eff_k = min(target_k, len(keep))
     per_item_cap = max(96, int(budget / eff_k)) if (budget and eff_k >= 6) else 0
 
-    def _fit_budget(item, current_used):
+    def _fit_budget(item, current_used, *, eff_budget=budget, eff_cap=per_item_cap):
         cap_room = None
-        if per_item_cap and item["tokens"] > per_item_cap:
-            cap_room = max(64, int(per_item_cap / .67))
-        if budget and current_used + item["tokens"] > budget:
-            rem_room = int((budget - current_used) / .67)
+        if eff_cap and item["tokens"] > eff_cap:
+            cap_room = max(64, int(eff_cap / .67))
+        if eff_budget and current_used + item["tokens"] > eff_budget:
+            rem_room = int((eff_budget - current_used) / .67)
             if rem_room < 64:
                 return False
             cap_room = min(cap_room, rem_room) if cap_room is not None else rem_room
@@ -358,7 +387,7 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
             prev = (item["text"], item.get("window"), item["tokens"])
             focus(item, cue, patterns, cap_room)
             if (not item["text"]
-                    or (budget and current_used + item["tokens"] > budget)
+                    or (eff_budget and current_used + item["tokens"] > eff_budget)
                     or ((item.get("literal_track") or level == "L3") and not literal_hit(query, item["text"]))):
                 item["text"], prev_window, item["tokens"] = prev
                 if has_window:
@@ -368,18 +397,61 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
                 return False
         return True
 
-    ordered = conflict_order(
-        sorted(keep, key=lambda x: (x["chunk_id"] != preferred, x["chunk_id"] not in exact_ids, -x["final"], x["chunk_id"])),
-        successors,
-    )
+    if pass2_append_only:
+        p1_ord = conflict_order(
+            sorted(
+                (x for x in keep if x.get("_pass1", True)),
+                key=lambda x: (x["chunk_id"] != preferred, x["chunk_id"] not in exact_ids, -x["final"], x["chunk_id"]),
+            ),
+            successors,
+        )
+        p2_ord = conflict_order(
+            sorted(
+                (x for x in keep if not x.get("_pass1", True)),
+                key=lambda x: (x["chunk_id"] != preferred, x["chunk_id"] not in exact_ids, -x["final"], x["chunk_id"]),
+            ),
+            successors,
+        )
+        ordered = p1_ord + p2_ord
+    else:
+        ordered = conflict_order(
+            sorted(keep, key=lambda x: (x["chunk_id"] != preferred, x["chunk_id"] not in exact_ids, -x["final"], x["chunk_id"])),
+            successors,
+        )
+    # Protect Pass-1 Slot 1 (0.0pp Single-Hop R@1 regression) without overriding preferred, exact_ids, or conflicting corrections.
+    if (
+        ordered
+        and ordered[0].get("_pass1") is False
+        and ordered[0]["chunk_id"] != preferred
+        and ordered[0]["chunk_id"] not in exact_ids
+    ):
+        top_p1 = next((x for x in ordered if x.get("_pass1") is True), None)
+        if (
+            top_p1 is not None
+            and (top_p1.get("rr") or 0.0) >= 0.70
+            and ordered[0]["final"] < top_p1["final"] + 0.08
+            and not (ordered[0].get("kind") == "correction" and conflicts(ordered[0], top_p1, successors))
+        ):
+            ordered.remove(top_p1)
+            ordered.insert(0, top_p1)
+
+    if target_k <= 0 or not ordered:
+        for x in keep:
+            x.pop("_pass1", None)
+        if purpose == "active" and eff_offset > 0:
+            meta["has_more"] = False
+            meta["next_offset"] = None
+        return [], meta
+
+    sel_limit = min(32, eff_offset + target_k + 1) if eff_offset else target_k
+    sel_budget = budget * max(1, math.ceil(sel_limit / max(1, target_k))) if (eff_offset and budget) else budget
+    degraded = best == 0.0 and all(x.get("rr") is None for x in ordered)
     picked, used = [], 0
     picked_ids, skipped_ids, picked_sigs = set(), set(), set()
-    if target_k <= 0 or not ordered:
-        return picked, meta
 
     # Slot 1: strictly emit the first budget-fitting item of ordered (0.0pp Single-Hop R@1 regression).
     for x in ordered:
-        if _fit_budget(x, used):
+        if _fit_budget(x, used, eff_budget=sel_budget):
             used += x["tokens"]
             picked.append(x)
             picked_ids.add(x["chunk_id"])
@@ -387,9 +459,9 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
             break
         skipped_ids.add(x["chunk_id"])
 
-    # Slots 2..target_k: submodular aspect coverage + Float32 cosine MMR.
+    # Slots 2..sel_limit: submodular aspect coverage + Float32 cosine MMR.
     remaining = [x for x in ordered if x["chunk_id"] not in picked_ids and x["chunk_id"] not in skipped_ids]
-    if picked and len(picked) < target_k and remaining:
+    if picked and len(picked) < sel_limit and remaining:
         q_weights, cov_map = _build_query_aspects(query, keep)
         sess_cache = {id(x): _session_key(x) for x in (*picked, *remaining)}
         sig_cache = {k: _sig_from_sess(v) for k, v in sess_cache.items()}
@@ -399,16 +471,20 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
             covered.update(cov_map.get(x["chunk_id"], ()))
         rr_floor = max(0.20, best - (0.28 if purpose == "auto" else 0.35))
         slot45_rr_min = max(0.28, 0.40 * best) if purpose == "active" else max(0.45, 0.55 * best)
-        while len(picked) < target_k and remaining:
+        while len(picked) < sel_limit and remaining:
             if len(picked) >= 3:
                 slot_cands = [
                     x for x in remaining
-                    if (x.get("rr") or 0.0) >= slot45_rr_min
+                    if (degraded or (x.get("rr") or 0.0) >= slot45_rr_min)
                     and sig_cache[id(x)] not in picked_sigs
                     and all(_grams_jaccard(grams_cache[id(x)], grams_cache[id(y)]) < 0.55 for y in picked)
                 ]
             else:
                 slot_cands = remaining
+            if pass2_append_only:
+                p1_slot_cands = [x for x in slot_cands if x.get("_pass1", True)]
+                if p1_slot_cands:
+                    slot_cands = p1_slot_cands
             if not slot_cands:
                 break
             best_cand = None
@@ -426,7 +502,7 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
                     best_key = key
                     best_cand = x
             remaining.remove(best_cand)
-            if not _fit_budget(best_cand, used):
+            if not _fit_budget(best_cand, used, eff_budget=sel_budget):
                 continue
             used += best_cand["tokens"]
             skey = _session_key(best_cand)
@@ -446,6 +522,8 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
             key=lambda x: (-x["final"], x["chunk_id"]),
         )
         for corr in unpicked_corrs:
+            if pass2_append_only and corr.get("_pass1") is False:
+                continue
             victims = [
                 (i, p) for i, p in enumerate(picked)
                 if conflicts(corr, p, successors) and corr["final"] >= p["final"]
@@ -454,11 +532,48 @@ def select_final(keep, *, target_k, best, meta, query, cue, purpose, patterns, l
                 continue
             idx, victim = min(victims, key=lambda pair: (pair[1]["final"], -pair[0]))
             trial_used = used - victim["tokens"]
-            if _fit_budget(corr, trial_used):
+            if _fit_budget(corr, trial_used, eff_budget=sel_budget):
                 picked_ids.discard(victim["chunk_id"])
                 picked[idx] = corr
                 picked_ids.add(corr["chunk_id"])
                 used = trial_used + corr["tokens"]
         picked = conflict_order(picked, successors)
 
+    if purpose == "active":
+        if eff_offset > 0:
+            page_slice = picked[eff_offset : eff_offset + target_k]
+            page, page_used = [], 0
+            last_kept_idx = None
+            for rel_i, x in enumerate(page_slice):
+                if _fit_budget(x, page_used, eff_budget=budget):
+                    page_used += x["tokens"]
+                    page.append(x)
+                    last_kept_idx = eff_offset + rel_i
+            next_pos = (last_kept_idx + 1) if last_kept_idx is not None else (eff_offset + len(page_slice))
+            has_more = bool(next_pos > eff_offset and next_pos <= 24 and len(picked) > next_pos)
+            meta["has_more"] = has_more
+            meta["next_offset"] = next_pos if has_more else None
+            picked = page
+        else:
+            has_more = False
+            if len(picked) > 0 and len(picked) <= 24 and len(keep) > len(picked):
+                unpicked = [x for x in ordered if x["chunk_id"] not in picked_ids]
+                if len(picked) < 3 or degraded:
+                    has_more = bool(unpicked)
+                else:
+                    slot45_rr_min = max(0.28, 0.40 * best)
+                    p_sigs = {_source_day_sig(p) for p in picked}
+                    p_grams = [_text_bigrams(p["text"]) for p in picked]
+                    has_more = any(
+                        (x.get("rr") or 0.0) >= slot45_rr_min
+                        and _source_day_sig(x) not in p_sigs
+                        and all(_grams_jaccard(_text_bigrams(x["text"]), pg) < 0.55 for pg in p_grams)
+                        for x in unpicked
+                    )
+            if has_more:
+                meta["has_more"] = True
+                meta["next_offset"] = len(picked)
+
+    for x in keep:
+        x.pop("_pass1", None)
     return picked, meta

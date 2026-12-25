@@ -2206,7 +2206,8 @@ def test_phase2a_06_algebraic_expansion_and_10a_contrastive_probes(tmp_path: Pat
             name = retrieval_index.CTX
 
             def embed(self, texts, **kw):
-                embed_batches.append(list(texts))
+                if kw.get("kind", "query") == "query":
+                    embed_batches.append(list(texts))
                 out = []
                 for t in texts:
                     if "alpine hiking" in t.lower() and "pottery" not in t.lower():
@@ -3587,4 +3588,887 @@ def test_wave0_credential_redaction_and_secret_token_contract():
         t0 = _time.perf_counter()
         fn(payload)
         assert (_time.perf_counter() - t0) < 0.25, f"slow ReDoS on {payload[:32]!r}"
+
+
+def test_wave1a_11_pass2_tail_expansion_slot1_protection_and_hotpath_isolation(tmp_path: Path):
+    from sandbox_v2 import c1
+    from sandbox_v2.core import text as core_text
+
+    def mk(cid, text, *, vec_rank=None, fts_rank=None, src=None, kind="episode"):
+        return {
+            "chunk_id": cid, "mem_id": cid, "source": src or f"locomo/c0/s{cid:02d}/D{cid}:1",
+            "heading": f"Note {cid} (2023-05-{(cid % 28) + 1:02d})",
+            "heading_full": f"Note {cid} (2023-05-{(cid % 28) + 1:02d})",
+            "subject": f"Note {cid}",
+            "text": text, "_raw_text": text, "_actor": "Melanie", "privacy": "normal", "zone": "daily",
+            "tier": "L1_active", "kind": kind, "retention_tier": "L_long", "write_actor": "user",
+            "status": "live", "mtime": "2023-05-08T10:00:00Z", "observed_at": None, "chunk_index": 0,
+            "chunk_total": 1, "parent_id": None, "cos": 0.6, "raw_cos": 0.6, "rr": None, "fts": 0.5,
+            "recency": 0.9, "salience": 0.8, "base": 0.0, "final": 0.0, "strength": 1.0,
+            "routes": ["fts", "vector"], "vec_rank": vec_rank or cid, "fts_rank": fts_rank or cid, "title": 0,
+        }
+
+    cands_24 = [mk(i, f"Unique activity number {i} topic_tok_{i} in studio {i}") for i in range(1, 25)]
+    pats = core_text.window_patterns(query_terms=["activity", "studio"])
+    q_multi = "List all activities in the studio"
+
+    # 1. Pass 1 (16) + Pass 2 (8) runs on active L0 multi-hop; Slot-1 protection holds when Pass-2 lead < 0.08.
+    calls = []
+
+    class _TwoPassRR:
+        def __init__(self, tail_score, *, p1_top=0.76, fail_pass2=False):
+            self.tail_score = tail_score
+            self.p1_top = p1_top
+            self.fail_pass2 = fail_pass2
+
+        def rerank(self, query, docs, **opts):
+            calls.append(len(docs))
+            if len(calls) == 2 and self.fail_pass2:
+                raise TimeoutError("pass2_timeout")
+            scores = []
+            for d in docs:
+                if "topic_tok_1 " in d:
+                    scores.append(self.p1_top)
+                elif "topic_tok_20 " in d:
+                    scores.append(self.tail_score)
+                else:
+                    scores.append(0.55)
+            return {
+                "model_used": "0.6b",
+                "scores": scores,
+                "margins": [c1._score_to_margin(s, 2.5) for s in scores],
+                "temp": 2.5,
+            }
+
+    # tail_score=0.92 (final=0.817) > p1_top=0.76 (final=0.808) by +0.009 (< 0.08) -> Slot 1 protection keeps #1!
+    calls.clear()
+    picked_prot, meta_prot = c1.rerank(
+        [dict(c) for c in cands_24], query=q_multi, cue=q_multi, purpose="active", patterns=pats,
+        level="L0", reranker=_TwoPassRR(0.92, p1_top=0.76), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"activity"},
+        top_k=8, budget=4000, stitch=lambda it: None, count_gray=False,
+    )
+    assert calls == [16, 8]
+    assert meta_prot["rerank_pass2_docs"] == 8
+    assert meta_prot["rerank_pass1_ms"] >= 0.0 and meta_prot["rerank_pass2_ms"] >= 0.0
+    assert picked_prot[0]["chunk_id"] == 1
+    assert 20 in [p["chunk_id"] for p in picked_prot]
+    assert all("_pass1" not in p for p in picked_prot)
+
+    # p1_top=0.71 (final=0.768) vs tail_score=0.98 (final=0.865, delta=+0.097 >= 0.08) -> Pass-2 takes Slot 1!
+    calls.clear()
+    picked_win, _ = c1.rerank(
+        [dict(c) for c in cands_24], query=q_multi, cue=q_multi, purpose="active", patterns=pats,
+        level="L0", reranker=_TwoPassRR(0.98, p1_top=0.71), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"activity"},
+        top_k=8, budget=4000, stitch=lambda it: None, count_gray=False,
+    )
+    assert calls == [16, 8]
+    assert picked_win[0]["chunk_id"] == 20
+
+    # Pass-2 timeout cleanly falls back to Pass 1 with ZERO fallback error!
+    calls.clear()
+    picked_fb, meta_fb = c1.rerank(
+        [dict(c) for c in cands_24], query=q_multi, cue=q_multi, purpose="active", patterns=pats,
+        level="L0", reranker=_TwoPassRR(0.98, fail_pass2=True), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"activity"},
+        top_k=8, budget=4000, stitch=lambda it: None, count_gray=False,
+    )
+    assert calls == [16, 8]
+    assert meta_fb["rerank_fallback"] is None
+    assert meta_fb["rerank_pass2_docs"] == 0
+    assert picked_fb and picked_fb[0]["chunk_id"] == 1
+
+    # Pass 2 NEVER triggers on purpose="auto", level="L1", or single-hop offset=0!
+    for purpose, lvl, q in (("auto", "L0", q_multi), ("active", "L1", q_multi), ("active", "L0", "What studio is it?")):
+        calls.clear()
+        _, meta_skip = c1.rerank(
+            [dict(c) for c in cands_24], query=q, cue=q, purpose=purpose, patterns=pats,
+            level=lvl, reranker=_TwoPassRR(0.95), model="0.6b", deadline=time.monotonic() + 5.0,
+            gate=lambda it, **kw: True, successors={}, preferred=None, terms={"activity"},
+            top_k=8, budget=4000, stitch=lambda it: None, count_gray=False,
+        )
+        assert len(calls) == 1 and meta_skip["rerank_pass2_docs"] == 0
+
+    # 2. P1-4: Pass-1 Slot-1 protection NEVER overrides preferred, exact_ids, or conflicting Pass-2 correction.
+    p1_top_item = mk(101, "PortRule: deploy service uses port 8080.", vec_rank=1, fts_rank=1, src="s/p1")
+    p1_top_item["subject"] = "PortRule"
+    p1_top_item.update(rr=0.76, base=0.80, final=0.768, _pass1=True, tokens=10)
+    p2_pref = mk(102, "Preferred tail item", vec_rank=20, fts_rank=20, src="s/p2a")
+    p2_pref.update(rr=0.78, base=0.40, final=0.780, _pass1=False, tokens=10)
+    picked_pref, _ = c1.select_final(
+        [dict(p1_top_item), dict(p2_pref)], target_k=2, best=0.78, meta={}, query="deploy port",
+        cue="deploy port", purpose="active", patterns=pats, level="L0", budget=2000,
+        preferred=102, successors={}, raw_vec_map=None, focus=c1.focus, literal_hit=c1.literal_hit,
+        conflict_order=c1.conflict_order, conflicts=c1.conflicts,
+    )
+    assert picked_pref[0]["chunk_id"] == 102
+
+    p2_exact = mk(103, "RFC-9110 exact identifier spec for HTTP", vec_rank=20, fts_rank=1, src="s/p2b")
+    p2_exact["subject"] = "RFC-9110"
+    p2_exact.update(rr=0.78, base=0.40, final=0.780, _pass1=False, tokens=10)
+    picked_exact, _ = c1.select_final(
+        [dict(p1_top_item), dict(p2_exact)], target_k=2, best=0.78, meta={}, query="RFC-9110 HTTP",
+        cue="RFC-9110 HTTP", purpose="active", patterns=pats, level="L0", budget=2000,
+        preferred=None, successors={}, raw_vec_map=None, focus=c1.focus, literal_hit=c1.literal_hit,
+        conflict_order=c1.conflict_order, conflicts=c1.conflicts,
+    )
+    assert picked_exact[0]["chunk_id"] == 103
+
+    p2_corr = mk(104, "Correction: deploy service uses port 9090.", vec_rank=20, fts_rank=20, src="s/p2c", kind="correction")
+    p2_corr["subject"] = "PortRule"
+    p2_corr.update(rr=0.79, base=0.40, final=0.785, _pass1=False, tokens=10)
+    picked_corr, _ = c1.select_final(
+        [dict(p1_top_item), dict(p2_corr)], target_k=2, best=0.79, meta={}, query="deploy port",
+        cue="deploy port", purpose="active", patterns=pats, level="L0", budget=2000,
+        preferred=None, successors={}, raw_vec_map=None, focus=c1.focus, literal_hit=c1.literal_hit,
+        conflict_order=c1.conflict_order, conflicts=c1.conflicts,
+    )
+    assert picked_corr[0]["chunk_id"] == 104
+
+    # P2-3: Single-hop offset>0 Pass-2 appends after Pass-1 so [0:offset) prefix stays deterministic and disjoint!
+    q_single = "What studio did Melanie visit?"
+    calls.clear()
+    sh_p0, _ = c1.rerank(
+        [dict(c) for c in cands_24], query=q_single, cue=q_single, purpose="active", patterns=pats,
+        level="L0", reranker=_TwoPassRR(0.98, p1_top=0.76), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"studio"},
+        top_k=3, budget=4000, stitch=lambda it: None, count_gray=False, offset=0,
+    )
+    assert calls == [16]
+    calls.clear()
+    sh_p1, sh_m1 = c1.rerank(
+        [dict(c) for c in cands_24], query=q_single, cue=q_single, purpose="active", patterns=pats,
+        level="L0", reranker=_TwoPassRR(0.98, p1_top=0.76), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"studio"},
+        top_k=3, budget=4000, stitch=lambda it: None, count_gray=False, offset=3,
+    )
+    assert calls == [16, 8] and sh_m1["rerank_pass2_docs"] == 8
+    assert set(x["chunk_id"] for x in sh_p0).isdisjoint(set(x["chunk_id"] for x in sh_p1))
+
+    # 3. HotPath EWMA observes rerank_pass1_ms ONLY (slow Pass 2 must NOT pollute HotPath).
+    worker, _, _ = _make_worker(tmp_path / "hotpath_p1")
+    try:
+        for i in range(1, 20):
+            _rpc(worker, "memory.edit_or_create", {
+                "subject": f"Act{i}",
+                "text": f"Unique studio activity item {i} milestone_k_{i}",
+                "kind": "episode",
+                "importance": 4,
+            })
+        observed = []
+        real_observe = worker.hot_path.observe
+
+        def _rec_observe(ms, fb=None):
+            observed.append((ms, fb))
+            return real_observe(ms, fb)
+
+        worker.hot_path.observe = _rec_observe
+
+        class _SlowPass2RR:
+            def __init__(self):
+                self.n = 0
+
+            def rerank(self, query, docs, **opts):
+                self.n += 1
+                if self.n == 2:
+                    time.sleep(0.06)
+                return {"model_used": "0.6b", "scores": [0.80] * len(docs), "margins": [3.5] * len(docs), "temp": 2.5}
+
+        worker._reranker = _SlowPass2RR()
+        worker.gpu_allowed = True
+        worker.l3_lockout = False
+        res = _rpc(worker, "recall.query", {
+            "query": "List all studio activity items",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "k": 8,
+            "budget": 4000,
+        })["result"]
+        assert res["rerank_pass2_docs"] > 0
+        assert res["rerank_pass2_ms"] >= 45.0
+        assert res["rerank_pass1_ms"] < res["rerank_ms"]
+        assert len(observed) == 1
+        assert observed[0][0] == pytest.approx(res["rerank_pass1_ms"])
+        assert observed[0][1] is None
+    finally:
+        worker.close()
+
+
+def test_wave1a_12_prf_actor_conflict_and_bilinear_facet_expansion(tmp_path: Path):
+    import numpy as np
+    from sandbox_v2 import c1_query, retrieval, retrieval_expand, retrieval_index as shadow
+    from sandbox_v2.core import db as core_db, ingest, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, iso_time, transaction
+
+    # Locked 4B contract: Open-Domain stays "clue" for rerank instruct and "open_domain" for embed_mode.
+    assert len(retrieval_expand._SEMANTIC_FACETS) == 12
+    q_open = "Would Melanie likely enjoy outdoor wildlife photography?"
+    assert c1_query.route_instruct(q_open, "active") == "clue"
+    assert c1_query.route_embed_mode(q_open, "active") == "open_domain"
+
+    worker, db_path, _ = _make_worker(tmp_path)
+    try:
+        now = time.time()
+        ts = iso_time(now)
+        cids = {}
+        with connect(db_path) as conn:
+            with transaction(conn):
+                rows = [
+                    # 401: Caroline conflict self-report (high initial CTX sim, MUST be excluded from PRF pos_seeds & facet boost!)
+                    (401, "Caroline", "Caroline: I went hiking near waterfalls in Oregon.", "normal"),
+                    # 402: Melanie seed (matches actor, vector axis 1)
+                    (402, "Melanie", "Melanie: I love sketching wildflowers in my notebook.", "normal"),
+                    # 403: Melanie unseen behavioral memory discovered via PRF/facet D_F (0 CTX overlap!)
+                    (403, "Melanie", "Melanie: I camped under redwoods and photographed mountain owls.", "normal"),
+                    # 404: Caroline unseen conflict aligned with facet axis (MUST NOT get vec_facet_rank!)
+                    (404, "Caroline", "Caroline: I camped in Montana and took nature photos.", "normal"),
+                ]
+                for mid, spk, txt, priv in rows:
+                    src = f"locomo/conv_12/s0{mid - 400}/D{mid - 400}:1"
+                    subj = f"{spk} (8 May, 2023) [D{mid - 400}:1]"
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual',?,?,?,'live',?,?,'L1_active','daily','[]','user','L_long',?)",
+                        (mid, "episode", subj, txt, txt, 4, src, priv, ts, ts, core_text.sha1_text(txt),
+                         json.dumps({"actor": spk}), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=subj, text=txt, mtime=ts, privacy=priv, mem_id=mid)
+                    conn.execute("UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?", (cid,))
+                    conn.execute("INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) VALUES(?, 'L_long', ?, ?, NULL, 'user')",
+                                 (mid, RETENTION["L_long"][0], now))
+                    cids[mid] = cid
+            shadow.sync_clean_fts_incremental(conn)
+
+            # 8D orthonormal basis:
+            # axis 0: Caroline distractor; axis 1: Melanie seed; axis 2: outdoor nature facet; axis 7: orthogonal zero-CTX
+            vecs_ctx = {
+                401: np.array([1, 0, 0, 0, 0, 0, 0, 0], dtype="<f4"),
+                402: np.array([0, 1, 0, 0, 0, 0, 0, 0], dtype="<f4"),
+                403: np.array([0, 0, 0, 0, 0, 0, 0, 1], dtype="<f4"),  # 0 CTX overlap with query!
+                404: np.array([0, 0, 0, 0, 0, 0, 0, 1], dtype="<f4"),  # 0 CTX overlap with query!
+            }
+            vecs_raw = {
+                401: np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="<f4"),
+                402: np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="<f4"),
+                403: np.array([0.0, 0.3, 0.9539, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="<f4"),
+                404: np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="<f4"),
+            }
+            with transaction(conn):
+                for mid, cid in cids.items():
+                    core_db.put_vector(conn, cid, shadow.CTX, vecs_ctx[mid])
+                    core_db.put_vector(conn, cid, shadow.RAW, vecs_raw[mid])
+                    conn.execute("DELETE FROM vector_dirty WHERE chunk_id=?", (cid,))
+
+        doc_calls = []
+
+        class _FacetEmbedder:
+            name = shadow.CTX
+            model = "wave1a-test-facet"
+
+            def embed(self, texts, *, kind="document", **kw):
+                if kind == "document":
+                    doc_calls.append(len(texts))
+                    out = []
+                    for t in texts:
+                        if "outdoor nature" in t:
+                            out.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                        elif "arts crafts" in t:
+                            out.append([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                        else:
+                            out.append([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+                    return out
+                # Query vector aligns with axis 0 (Caroline trap), axis 1 (Melanie seed), and axis 2 (outdoor facet)!
+                return [[0.55, 0.50, 0.6689, 0.0, 0.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        class _FacetRR:
+            def rerank(self, query, docs, **opts):
+                sc = [0.86 if ("redwoods" in d or "wildflowers" in d) else 0.45 for d in docs]
+                return {"model_used": "0.6b", "scores": sc, "margins": [3.5 if s > 0.8 else -0.5 for s in sc], "temp": 2.5}
+
+        emb = _FacetEmbedder()
+        with connect(db_path, read_only=True) as conn:
+            # 1. purpose="auto" -> ZERO facet embedding calls!
+            retrieval.recall(
+                conn, q_open, purpose="auto", top_k=5, budget=1200, deadline=time.monotonic() + 5.0,
+                now=now, context={"zone": "daily", "explicit": False, "mode": "auto"}, allow_private=False,
+                embedder=emb, reranker=_FacetRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            assert doc_calls == []
+
+            # 2. First active open_domain call -> embeds 12 facets ONCE, discovers 403 via vec_facet_rank, excludes 404!
+            items1, _ = retrieval.recall(
+                conn, q_open, purpose="active", top_k=5, budget=2400, deadline=time.monotonic() + 5.0,
+                now=now, context={"zone": "daily", "explicit": True, "mode": "active"}, allow_private=False,
+                embedder=emb, reranker=_FacetRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            assert doc_calls == [12]
+            by_mid = {it["mem_id"]: it for it in items1}
+            assert 403 in by_mid
+            assert by_mid[403].get("vec_facet_rank") is not None
+            assert 404 not in by_mid or by_mid[404].get("vec_facet_rank") is None
+
+            # 3. Second active open_domain call -> hits _FACET_CACHE & _DF_CACHE (0 extra document embeds!).
+            items2, _ = retrieval.recall(
+                conn, q_open, purpose="active", top_k=5, budget=2400, deadline=time.monotonic() + 5.0,
+                now=now, context={"zone": "daily", "explicit": True, "mode": "active"}, allow_private=False,
+                embedder=emb, reranker=_FacetRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            assert doc_calls == [12]
+            assert 403 in [it["mem_id"] for it in items2]
+
+            # 4. P1-1: _DF_CACHE skips writable raw_mat & prevents GC id() reuse stale hits on read-only raw_mat.
+            f_mat = retrieval_expand._get_facet_matrix(emb, 8, time.monotonic() + 5.0)
+            assert f_mat is not None
+            w_raw = np.eye(8, dtype=np.float32)[:4]
+            w_ids = np.array([1, 2, 3, 4], dtype=int)
+            df_w1 = retrieval_expand._get_df_matrix(w_raw, w_ids, f_mat)
+            w_raw[0, :] = np.array([0, 0, 1, 0, 0, 0, 0, 0], dtype=np.float32)
+            df_w2 = retrieval_expand._get_df_matrix(w_raw, w_ids, f_mat)
+            assert not np.allclose(df_w1[0], df_w2[0])
+
+            ro_a = np.array([[1, 0, 0, 0, 0, 0, 0, 0]], dtype=np.float32)
+            ro_b = np.array([[0, 0, 1, 0, 0, 0, 0, 0]], dtype=np.float32)
+            ro_a.flags.writeable = ro_b.flags.writeable = False
+            ro_ids = np.array([1], dtype=int)
+            df_a = retrieval_expand._get_df_matrix(ro_a, ro_ids, f_mat)
+            df_a_hit = retrieval_expand._get_df_matrix(ro_a, ro_ids, f_mat)
+            assert df_a_hit is df_a
+            del ro_a
+            df_b = retrieval_expand._get_df_matrix(ro_b, ro_ids, f_mat)
+            assert df_b is not df_a and not np.allclose(df_a, df_b)
+
+            # 5. P2-4: _FACET_CACHE isolates distinct mock embedder instances with model=None; actor_filter overrides query actor!
+            class _NoModelEmbed:
+                def __init__(self, axis):
+                    self.axis = axis
+
+                def embed(self, texts, **kw):
+                    v = [0.0] * 8
+                    v[self.axis] = 1.0
+                    return [v for _ in texts]
+
+            f_m1 = retrieval_expand._get_facet_matrix(_NoModelEmbed(1), 8, time.monotonic() + 5.0)
+            f_m2 = retrieval_expand._get_facet_matrix(_NoModelEmbed(2), 8, time.monotonic() + 5.0)
+            assert f_m1 is not None and f_m2 is not None and not np.allclose(f_m1, f_m2)
+
+            items_af, _ = retrieval.recall(
+                conn, "Would Caroline likely enjoy outdoor wildlife photography?", purpose="active",
+                actor_filter="Melanie", top_k=5, budget=2400, deadline=time.monotonic() + 5.0,
+                now=now, context={"zone": "daily", "explicit": True, "mode": "active"}, allow_private=False,
+                embedder=emb, reranker=_FacetRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            assert items_af and all(it["mem_id"] in (402, 403) for it in items_af)
+    finally:
+        worker.close()
+
+
+def test_wave1a_13_df_gated_bridge_entity_probe(tmp_path: Path):
+    from sandbox_v2 import retrieval, retrieval_index as shadow
+    from sandbox_v2.core import ingest, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, iso_time, transaction
+
+    worker, db_path, _ = _make_worker(tmp_path)
+    try:
+        now = time.time()
+        ts = iso_time(now)
+        with connect(db_path) as conn:
+            with transaction(conn):
+                rows = [
+                    # Seed hit by query "collectibles": mentions rare bridge entity "Kestrel-99" + high-DF "CommonTown"
+                    (501, "Seed", "Melanie: My collectibles journal links directly to Kestrel-99 and CommonTown.", "normal"),
+                    # Unseen bridge target (ZERO query term overlap! Only contains "Kestrel-99")
+                    (502, "BridgeHit", "At Kestrel-99 an antique brass astrolabe was acquired.", "normal"),
+                    # Private bridge target (MUST NEVER leak when allow_private=False!)
+                    (503, "PrivateBridge", "Private vault code for Kestrel-99 is hidden.", "private"),
+                    # P1-2: ZH bridge term "景德镇" must hit 504 ("景德镇青花瓷") WITHOUT pulling single-char noise 505 ("风景如画")!
+                    (504, "ZhBridgeSeed", "Melanie: 我的收藏清单记录了景德镇手作。", "normal"),
+                    (505, "ZhBridgeHit", "在景德镇窑口定制了一套青花瓷茶具。", "normal"),
+                    (506, "ZhSingleCharNoise", "周末去山谷看风景如画的日落。", "normal"),
+                ]
+                # 14 noisy chunks containing "CommonTown" so DF("CommonTown") = 15 > max_df (12) -> rejected by DF gate!
+                for idx in range(510, 524):
+                    rows.append((idx, f"Noise{idx}", f"Passed through CommonTown lane {idx}.", "normal"))
+                for mid, subj, txt, priv in rows:
+                    src = f"locomo/conv_13/s{mid:03d}/D{mid}:1"
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual',?,?,?,'live',?,?,'L1_active','daily','[]','user','L_long',?)",
+                        (mid, "episode", subj, txt, txt, 4, src, priv, ts, ts, core_text.sha1_text(txt),
+                         json.dumps({"actor": "Melanie"}), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=subj, text=txt, mtime=ts, privacy=priv, mem_id=mid)
+                    conn.execute("UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?", (cid,))
+                    conn.execute("INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) VALUES(?, 'L_long', ?, ?, NULL, 'user')",
+                                 (mid, RETENTION["L_long"][0], now))
+            shadow.sync_clean_fts_incremental(conn)
+
+        class _BridgeRR:
+            def rerank(self, query, docs, **opts):
+                sc = [0.88 if ("astrolabe" in d or "collectibles" in d) else 0.25 for d in docs]
+                return {"model_used": "0.6b", "scores": sc, "margins": [4.0 if s > 0.8 else -2.0 for s in sc], "temp": 2.5}
+
+        with connect(db_path, read_only=True) as conn:
+            # Active multi-hop query discovers 502 via DF-gated bridge probe ("Kestrel-99"), drops CommonTown & private 503.
+            items_act, _ = retrieval.recall(
+                conn, "List all collectibles Melanie documented", purpose="active", top_k=6, budget=2400,
+                deadline=time.monotonic() + 5.0, now=now, context={"zone": "daily", "explicit": True, "mode": "active"},
+                allow_private=False, reranker=_BridgeRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            by_mid = {it["mem_id"]: it for it in items_act}
+            assert 501 in by_mid and 502 in by_mid
+            assert by_mid[502].get("bridge_rank") is not None
+            assert 503 not in by_mid
+            assert not any(mid >= 510 for mid in by_mid)
+
+            # purpose="auto" NEVER runs bridge probe -> 502 not discovered!
+            items_auto, _ = retrieval.recall(
+                conn, "List all collectibles Melanie documented", purpose="auto", top_k=6, budget=1200,
+                deadline=time.monotonic() + 5.0, now=now, context={"zone": "daily", "explicit": False, "mode": "auto"},
+                allow_private=False, reranker=_BridgeRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            assert 502 not in [it["mem_id"] for it in items_auto]
+
+            # P1-2: ZH bridge probe uses precise=True -> discovers 505 ("景德镇"), NEVER pulls single-char noise 506 ("风景")!
+            class _ZhBridgeRR:
+                def rerank(self, query, docs, **opts):
+                    sc = [0.85 if ("青花瓷" in d or "收藏清单" in d) else 0.70 for d in docs]
+                    return {"model_used": "0.6b", "scores": sc, "margins": [3.5] * len(docs), "temp": 2.5}
+
+            items_zh, _ = retrieval.recall(
+                conn, "列出所有收藏清单记录", purpose="active", top_k=6, budget=2400,
+                deadline=time.monotonic() + 5.0, now=now, context={"zone": "daily", "explicit": True, "mode": "active"},
+                allow_private=False, reranker=_ZhBridgeRR(), model="0.6b", level="L0", retrieval_profile="c1_live", use_prewarm=False,
+            )
+            zh_by_mid = {it["mem_id"]: it for it in items_zh}
+            assert 504 in zh_by_mid and 505 in zh_by_mid and zh_by_mid[505].get("bridge_rank") is not None
+            assert 506 not in zh_by_mid
+    finally:
+        worker.close()
+
+
+def test_wave1a_14_split_conformal_margin_gate_and_premise_flags():
+    from sandbox_v2 import c1, c1_gate
+    from sandbox_v2.core import text as core_text
+
+    assert c1_gate.AUTO_TAU_STRICT == 2.00
+    assert c1_gate.AUTO_TAU_CORR == -0.75
+    assert c1_gate.AUTO_VETO_MARGIN_BOOST == 1.75
+    assert c1_gate.AUTO_PREMISE_MARGIN_BOOST == 1.25
+
+    def mk(cid, text, *, heading="Note (2023-05-08)", actor=None, kind="fact", fts_rank=1):
+        return {
+            "chunk_id": cid, "mem_id": cid, "source": f"s/{cid}", "heading": heading,
+            "heading_full": heading, "subject": heading, "text": text, "_raw_text": text, "_actor": actor,
+            "privacy": "normal", "zone": "daily", "tier": "L1_active", "kind": kind, "retention_tier": "L_long",
+            "write_actor": "user", "status": "live", "mtime": "2023-05-08T10:00:00Z", "observed_at": None,
+            "chunk_index": 0, "chunk_total": 1, "parent_id": None, "cos": 0.8, "raw_cos": 0.8, "rr": None,
+            "fts": 0.8, "recency": 0.9, "salience": 0.8, "base": 0.8, "final": 0.8, "strength": 1.0,
+            "routes": ["fts"], "vec_rank": 1, "fts_rank": fts_rank, "title": 0,
+        }
+
+    class _FixedRR:
+        def __init__(self, score, margin):
+            self.score = score
+            self.margin = margin
+
+        def rerank(self, query, docs, **opts):
+            return {"model_used": "0.6b", "scores": [self.score] * len(docs), "margins": [self.margin] * len(docs), "temp": 2.5}
+
+    pats = core_text.window_patterns(query_terms=["coffee", "paris"])
+
+    # 1. Calibrated two-regime margin gate:
+    # normal fact at margin=1.50 (< 2.00) rejected, margin=2.625 (>= 2.00) kept;
+    # correction at margin=-0.25 (>= -0.75) survives, while margin=-1.25 (< -0.75) rejected!
+    p_fact_drop, _ = c1.rerank(
+        [mk(1, "Prefers pour-over coffee in the morning.", kind="fact")],
+        query="coffee preference", cue="coffee preference", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.64, 1.50), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"coffee"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert p_fact_drop == []
+
+    p_fact_keep, _ = c1.rerank(
+        [mk(11, "Prefers pour-over coffee in the morning.", kind="fact")],
+        query="coffee preference", cue="coffee preference", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.74, 2.625), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"coffee"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_fact_keep) == 1 and p_fact_keep[0]["rr_evidence"]["premise_flags"] == []
+
+    p_corr_keep, _ = c1.rerank(
+        [mk(2, "Correction: never deploy to production without tests.", kind="correction")],
+        query="deploy rule", cue="deploy rule", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.47, -0.25), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"deploy"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_corr_keep) == 1 and p_corr_keep[0]["rr_evidence"]["premise_flags"] == []
+
+    p_corr_drop, _ = c1.rerank(
+        [mk(12, "Correction: never deploy to production without tests.", kind="correction")],
+        query="deploy rule", cue="deploy rule", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.37, -1.25), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"deploy"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert p_corr_drop == []
+
+    # 2. Temporal conflict vs anchored match vs benign ZH "今天" preamble.
+    c_may20 = mk(3, "Melanie: I attended a concert yesterday.", heading="Melanie (20 May, 2023)", actor="Melanie")
+    p_tc_drop, _ = c1.rerank(
+        [dict(c_may20)], query="What concert did Melanie attend on May 7, 2023?",
+        cue="What concert did Melanie attend on May 7, 2023?", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.75, 2.80), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"concert"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert p_tc_drop == []  # req_tau = 2.00 + 1.25 = 3.25 > 2.80
+
+    p_tc_flag, _ = c1.rerank(
+        [dict(c_may20)], query="What concert did Melanie attend on May 7, 2023?",
+        cue="What concert did Melanie attend on May 7, 2023?", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.82, 3.60), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"concert"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_tc_flag) == 1 and "temporal_conflict" in p_tc_flag[0]["rr_evidence"]["premise_flags"]
+
+    c_may8 = mk(4, "Melanie: I attended a concert yesterday.", heading="Melanie (8 May, 2023)", actor="Melanie")
+    p_tc_ok, _ = c1.rerank(
+        [dict(c_may8)], query="What concert did Melanie attend on May 7, 2023?",
+        cue="What concert did Melanie attend on May 7, 2023?", purpose="auto", patterns=pats, level="L0",
+        reranker=_FixedRR(0.75, 2.75), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"concert"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_tc_ok) == 1 and p_tc_ok[0]["rr_evidence"]["premise_flags"] == []
+
+    # Conversational ZH "今天" must NOT falsely trigger temporal_conflict!
+    p_zh_today, _ = c1.rerank(
+        [mk(5, "平时喜欢喝乌龙茶和茉莉花茶。", heading="饮茶偏好 (2025-01-10)")],
+        query="今天突然忘了，我平时喜欢喝什么茶？", cue="我平时喜欢喝什么茶？", purpose="auto",
+        patterns=pats, level="L0", reranker=_FixedRR(0.75, 2.75), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"茶"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_zh_today) == 1 and p_zh_today[0]["rr_evidence"]["premise_flags"] == []
+
+    # 3. Strictly trimmed unmatched_proper_entity + P1-3 paired single-char quote safety.
+    p_ent, _ = c1.rerank(
+        [mk(6, "Melanie visited Boston during spring break.", actor="Melanie")],
+        query="Did Melanie visit Yellowstone National Park?", cue="Did Melanie visit Yellowstone National Park?",
+        purpose="auto", patterns=pats, level="L0", reranker=_FixedRR(0.82, 3.60), model="0.6b",
+        deadline=time.monotonic() + 5.0, gate=lambda it, **kw: True, successors={}, preferred=None,
+        terms={"yellowstone"}, top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_ent) == 1 and "unmatched_proper_entity" in p_ent[0]["rr_evidence"]["premise_flags"]
+
+    assert c1_gate._extract_query_proper_entities('Compare "A" and "B" options', []) == []
+    assert c1_gate._extract_query_proper_entities("看「甲」和「乙」哪个好", []) == []
+
+    p_zh_syn, _ = c1.rerank(
+        [mk(7, "周末在陶艺工坊做了手工茶杯。")],
+        query="我平时陶瓷手工喜欢做什么？", cue="我平时陶瓷手工喜欢做什么？",
+        purpose="auto", patterns=pats, level="L0", reranker=_FixedRR(0.75, 2.75), model="0.6b",
+        deadline=time.monotonic() + 5.0, gate=lambda it, **kw: True, successors={}, preferred=None,
+        terms={"陶瓷"}, top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_zh_syn) == 1 and p_zh_syn[0]["rr_evidence"]["premise_flags"] == []
+
+    # 4. Conservative polarity_conflict + P1-3 daily EN/ZH recall/cross-clause/allergy non-false-positive checks!
+    p_pol, _ = c1.rerank(
+        [mk(8, "Melanie: I drink espresso coffee every morning.", actor="Melanie")],
+        query="Why does Melanie never drink coffee?", cue="Why does Melanie never drink coffee?",
+        purpose="auto", patterns=pats, level="L0", reranker=_FixedRR(0.80, 3.50), model="0.6b",
+        deadline=time.monotonic() + 5.0, gate=lambda it, **kw: True, successors={}, preferred=None,
+        terms={"coffee"}, top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_pol) == 1 and "polarity_conflict" in p_pol[0]["rr_evidence"]["premise_flags"]
+
+    p_q_pref, _ = c1.rerank(
+        [mk(9, "我不喜欢吃香菜，点菜从不加香菜。")],
+        query="我喜欢吃香菜吗？", cue="我喜欢吃香菜吗？", purpose="auto",
+        patterns=pats, level="L0", reranker=_FixedRR(0.75, 2.75), model="0.6b",
+        deadline=time.monotonic() + 5.0, gate=lambda it, **kw: True, successors={}, preferred=None,
+        terms={"香菜"}, top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_q_pref) == 1 and p_q_pref[0]["rr_evidence"]["premise_flags"] == []
+
+    # P1-3 polarity false-positive guards:
+    assert c1_gate._has_polarity_conflict("I can't remember my favorite coffee shop.", "My favorite coffee shop is Blue Bottle.") is False
+    assert c1_gate._has_polarity_conflict("不要忘记明天的咖啡聚会", "明天下午三点咖啡聚会") is False
+    assert c1_gate._has_polarity_conflict("I don't mind waiting, I love coffee.", "Drinks coffee every day.") is False
+    assert c1_gate._has_polarity_conflict("我不喜欢下雨，但每天喝咖啡", "每天早上喝手冲咖啡") is False
+    assert c1_gate._has_polarity_conflict("I never eat peanuts.", "Severe peanut allergy recorded.") is False
+    assert c1_gate._has_polarity_conflict("我从不吃花生", "对花生过敏，平时忌口") is False
+
+    # 5. Zero impact on purpose="active": premise_flags omitted on active.
+    p_act, _ = c1.rerank(
+        [dict(c_may20)], query="What concert did Melanie attend on May 7, 2023?",
+        cue="What concert did Melanie attend on May 7, 2023?", purpose="active", patterns=pats, level="L0",
+        reranker=_FixedRR(0.55, 0.50), model="0.6b", deadline=time.monotonic() + 5.0,
+        gate=lambda it, **kw: True, successors={}, preferred=None, terms={"concert"},
+        top_k=3, budget=1200, stitch=lambda it: None, count_gray=False,
+    )
+    assert len(p_act) == 1 and "premise_flags" not in p_act[0]["rr_evidence"]
+
+
+def test_wave1a_15_active_actor_filter_and_offset_pagination(tmp_path: Path):
+    from sandbox_v2 import dynamics_engine as dynamics, retrieval_index as shadow
+    from sandbox_v2.core import ingest, text as core_text
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import RETENTION, iso_time, transaction
+
+    worker, db_path, _ = _make_worker(tmp_path)
+    try:
+        now = time.time()
+        ts = iso_time(now)
+        with connect(db_path) as conn:
+            with transaction(conn):
+                items_spec = [
+                    (601, "Melanie", "Melanie: Outdoor camp trip alpha with watercolor kit."),
+                    (602, "Melanie", "Melanie: Outdoor camp trip beta with ceramic mug."),
+                    (603, "Melanie", "Melanie: Outdoor camp trip gamma with cedar lantern."),
+                    (604, "Melanie", "Melanie: Outdoor camp trip delta with brass compass."),
+                    (605, "Melanie", "Melanie: Outdoor camp trip epsilon with wool blanket."),
+                    (606, "Caroline", "Caroline: Melanie led the outdoor camp trip zeta beautifully."),
+                    (607, "Caroline", "Caroline: Hey Melanie, I went on outdoor camp trip eta alone."),
+                    (608, "Caroline", "Caroline: I packed outdoor camp trip theta gear yesterday."),
+                ]
+                for mid, spk, txt in items_spec:
+                    src = f"locomo/conv_15/s{mid - 600:02d}/D{mid - 600}:1"
+                    subj = f"{spk} (2023-05-{mid - 600:02d}) [D{mid - 600}:1]"
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,?,'L1_active','daily','[]','user','L_long',?)",
+                        (mid, "episode", subj, txt, txt, 4, src, ts, ts, core_text.sha1_text(txt),
+                         json.dumps({"actor": spk}), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=subj, text=txt, mtime=ts, privacy="normal", mem_id=mid)
+                    conn.execute("UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?", (cid,))
+                    conn.execute("INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) VALUES(?, 'L_long', ?, ?, NULL, 'user')",
+                                 (mid, RETENTION["L_long"][0], now))
+                dynamics.archive_row(
+                    conn, source_ref="archive/camp/1", subject="OldCamp",
+                    body="Archived outdoor camp trip notebook.", privacy="normal", zone="daily",
+                    now=now - 86400 * 60, mem_id=None, half_life=14.0,
+                )
+            shadow.sync_clean_fts_incremental(conn)
+
+        class _OrderRR:
+            def rerank(self, query, docs, **opts):
+                order = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
+                scores = []
+                for d in docs:
+                    idx = next((i for i, tok in enumerate(order) if tok in d), 7)
+                    scores.append(round(0.90 - 0.04 * idx, 3))
+                return {"model_used": "0.6b", "scores": scores, "margins": [3.5] * len(docs), "temp": 2.5}
+
+        worker._reranker = _OrderRR()
+        worker.gpu_allowed = True
+        worker.l3_lockout = False
+
+        # 1. actor_filter="Melanie" keeps match_speaker (601..605) & match_3p_mention (606), excludes Caroline self-reports (607, 608), suppresses cold_matches!
+        af_res = _rpc(worker, "recall.query", {
+            "query": "List all outdoor camp trips",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "actor_filter": "Melanie",
+            "k": 8,
+            "budget": 4000,
+        })["result"]
+        af_mids = [it["mem_id"] for it in af_res["items"]]
+        assert set(af_mids) == {601, 602, 603, 604, 605, 606}
+        assert 607 not in af_mids and 608 not in af_mids
+        assert af_res["cold_matches"] == []
+        assert "has_more" not in af_res and "next_offset" not in af_res
+
+        # 2. Pagination (k=3) across Page 0 -> Page 1 -> past end, disjoint items, cold_matches suppressed on offset > 0.
+        p0 = _rpc(worker, "recall.query", {
+            "query": "List all outdoor camp trips",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "actor_filter": "Melanie",
+            "k": 3,
+            "offset": 0,
+            "budget": 4000,
+        })["result"]
+        assert len(p0["items"]) == 3
+        assert p0["has_more"] is True and p0["next_offset"] == 3
+
+        p1 = _rpc(worker, "recall.query", {
+            "query": "List all outdoor camp trips",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "actor_filter": "Melanie",
+            "k": 3,
+            "offset": p0["next_offset"],
+            "budget": 4000,
+        })["result"]
+        assert len(p1["items"]) == 3
+        assert p1["has_more"] is False and p1["next_offset"] is None
+        assert p1["cold_matches"] == []
+        p0_ids = [it["mem_id"] for it in p0["items"]]
+        p1_ids = [it["mem_id"] for it in p1["items"]]
+        assert set(p0_ids).isdisjoint(set(p1_ids))
+        assert set(p0_ids) | set(p1_ids) == {601, 602, 603, 604, 605, 606}
+
+        # Past-the-end offset returns empty page cleanly.
+        p_end = _rpc(worker, "recall.query", {
+            "query": "List all outdoor camp trips",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "actor_filter": "Melanie",
+            "k": 3,
+            "offset": 12,
+            "budget": 4000,
+        })["result"]
+        assert p_end["items"] == []
+        assert p_end["has_more"] is False and p_end["next_offset"] is None
+
+        # 3. Unfiltered offset=0 preserves cold_matches; purpose="auto" ignores actor_filter & offset.
+        unfiltered = _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "k": 3,
+            "budget": 4000,
+        })["result"]
+        assert len(unfiltered["cold_matches"]) >= 1
+
+        auto_res = _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip",
+            "purpose": "auto",
+            "mode": "local",
+            "retrieval_profile": "c1_live",
+            "actor_filter": "sk-live1234567890abcdef",
+            "offset": 999,
+            "k": 3,
+            "budget": 1200,
+        })["result"]
+        assert "has_more" not in auto_res and "next_offset" not in auto_res
+
+        # 4. Invalid active actor_filter / offset rejected via JSON-RPC error.
+        assert "error" in _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip", "purpose": "active", "offset": 25,
+        })
+        assert "error" in _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip", "purpose": "active", "offset": -1,
+        })
+        assert "error" in _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip", "purpose": "active", "actor_filter": "A" * 49,
+        })
+        assert "error" in _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip", "purpose": "active", "actor_filter": "sk-live1234567890abcdef",
+        })
+
+        # 5. P1-5: Tight budget skipping items on offset>0 never loops or duplicates; offset=24 never contradicts; v2_safe k=12 aligns to 8!
+        from sandbox_v2 import c1
+        keep_30 = [
+            {
+                "chunk_id": i, "mem_id": i, "source": f"p15/s{i:02d}/D{i}:1",
+                "heading": f"H{i} (2023-06-{(i % 28) + 1:02d})",
+                "heading_full": f"H{i} (2023-06-{(i % 28) + 1:02d})",
+                "subject": f"H{i}",
+                "text": f"Distinct item_{i} token_seq_{i} " + ("detail " * (30 if i == 4 else 4)),
+                "tokens": 120 if i == 4 else 20,
+                "rr": 0.90 - 0.01 * i, "final": 0.90 - 0.01 * i, "base": 0.7,
+                "retention_tier": "L_long", "kind": "episode",
+            }
+            for i in range(1, 31)
+        ]
+        pats_15 = core_text.window_patterns(query_terms=["distinct", "item"])
+        # Budget=60 skips #4 (idx 3, 70 tok) and #6 (idx 5, 50 tok) while keeping #5 (idx 4, 15 tok);
+        # naive offset+len(page)=4 would duplicate #5; real cursor next_pos=5 advances cleanly to #6!
+        keep_skip = [dict(x) for x in keep_30[:10]]
+        for idx in (0, 1, 2, 6, 7):
+            keep_skip[idx]["tokens"] = 10
+        keep_skip[3]["literal_track"] = True
+        keep_skip[3]["tokens"] = 70
+        keep_skip[4]["tokens"] = 15
+        keep_skip[5]["literal_track"] = True
+        keep_skip[5]["tokens"] = 50
+        m_skip = {}
+        pg_skip, m_skip = c1.select_final(
+            keep_skip, target_k=3, best=0.89, meta=m_skip, query='"EXACT_UNMATCHED_TAG" item',
+            cue="item", purpose="active", patterns=pats_15, level="L0", budget=60,
+            preferred=None, successors={}, raw_vec_map=None, focus=c1.focus, literal_hit=c1.literal_hit,
+            conflict_order=c1.conflict_order, conflicts=c1.conflicts, offset=3,
+        )
+        assert [x["chunk_id"] for x in pg_skip] == [5]
+        assert m_skip["has_more"] is True and m_skip["next_offset"] == 5
+
+        # All items in slice skipped (idx 2 & 3 exceed page budget=50 under sel_budget=150) -> cursor advances to offset+len(slice)=4!
+        keep_all_skip = [dict(x) for x in keep_30[:6]]
+        for idx in (0, 1, 4, 5):
+            keep_all_skip[idx]["tokens"] = 5
+        for idx in (2, 3):
+            keep_all_skip[idx]["tokens"] = 55
+            keep_all_skip[idx]["literal_track"] = True
+        m_all = {}
+        pg_all, m_all = c1.select_final(
+            keep_all_skip, target_k=2, best=0.89, meta=m_all, query='"EXACT_UNMATCHED_TAG" item',
+            cue="item", purpose="active", patterns=pats_15, level="L0", budget=50,
+            preferred=None, successors={}, raw_vec_map=None, focus=c1.focus, literal_hit=c1.literal_hit,
+            conflict_order=c1.conflict_order, conflicts=c1.conflicts, offset=2,
+        )
+        assert pg_all == [] and m_all["has_more"] is True and m_all["next_offset"] == 4
+
+        # offset=24 with 30 items -> next_pos=27 > 24 -> MUST emit has_more=False, next_offset=None (no contradiction!).
+        m_24 = {}
+        pg_24, m_24 = c1.select_final(
+            [dict(x) for x in keep_30], target_k=3, best=0.89, meta=m_24, query="List all distinct items",
+            cue="distinct items", purpose="active", patterns=pats_15, level="L0", budget=4000,
+            preferred=None, successors={}, raw_vec_map=None, focus=c1.focus, literal_hit=c1.literal_hit,
+            conflict_order=c1.conflict_order, conflicts=c1.conflicts, offset=24,
+        )
+        assert len(pg_24) == 3
+        assert m_24["has_more"] is False and m_24["next_offset"] is None
+
+        # v2_safe with k=12 on active aligns top_k to min(k, 8) == 8 so next_offset == len(items) == 8!
+        with connect(db_path) as conn:
+            with transaction(conn):
+                for mid in range(620, 625):
+                    src = f"locomo/conv_15/s{mid - 600:02d}/D{mid - 600}:1"
+                    subj = f"Melanie (2023-06-{mid - 610:02d})"
+                    txt = f"Melanie: Outdoor camp trip extra_{mid} backpack."
+                    conn.execute(
+                        "INSERT INTO memories(id,kind,subject,body,detail,importance,source_path,source_kind,privacy,"
+                        "created_at,updated_at,status,content_hash,meta,tier,zone,sub_zones,write_actor,retention_tier,observed_at) "
+                        "VALUES(?,?,?,?,?,?,?,'manual','normal',?,?,'live',?,?,'L1_active','daily','[]','user','L_long',?)",
+                        (mid, "episode", subj, txt, txt, 4, src, ts, ts, core_text.sha1_text(txt),
+                         json.dumps({"actor": "Melanie"}), ts),
+                    )
+                    cid = ingest.insert_chunk(conn, source=src, heading=subj, text=txt, mtime=ts, privacy="normal", mem_id=mid)
+                    conn.execute("UPDATE chunks SET tier='L1_active',kind='episode',zone='daily',write_actor='user',retention_tier='L_long' WHERE id=?", (cid,))
+                    conn.execute("INSERT INTO memory_dynamics(mem_id,retention_tier,half_life_days,last_reinforced_at,expires_at,write_actor) VALUES(?, 'L_long', ?, ?, NULL, 'user')",
+                                 (mid, RETENTION["L_long"][0], now))
+            shadow.sync_clean_fts_incremental(conn)
+        safe_res = _rpc(worker, "recall.query", {
+            "query": "outdoor camp trip",
+            "purpose": "active",
+            "mode": "local",
+            "retrieval_profile": "v2_safe",
+            "k": 12,
+            "budget": 4000,
+        })["result"]
+        assert len(safe_res["items"]) == 8
+        assert safe_res["has_more"] is True and safe_res["next_offset"] == 8
+    finally:
+        worker.close()
+
 

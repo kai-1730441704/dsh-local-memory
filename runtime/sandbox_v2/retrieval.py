@@ -22,7 +22,9 @@ from . import retrieval_index as shadow
 from ._contracts import markers_py
 from .c1_query import (
     HARD_ACTOR_CONFLICTS,
+    MULTI_CUE_RE,
     _EN_ACTOR_STOP,
+    _PARTIAL_ROUTE_RE,
     _ZH_ACTOR_STOP,
     _contrastive_probes,
     classify_actor,
@@ -96,12 +98,25 @@ def _stitch_fragments(conn, item, ctx):
 
 
 def _algebraic_expand(conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map, *,
-                      live, ctx, gate, now, deadline, precise, terms, source_filter, section_filter, allow_private):
+                      live, ctx, gate, now, deadline, precise, terms, source_filter, section_filter, allow_private,
+                      embedder=None, purpose="active", actor_filter=""):
     return retrieval_expand._algebraic_expand(
         conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map,
         live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms,
         source_filter=source_filter, section_filter=section_filter, allow_private=allow_private,
         shell=c1.shell, gather_candidates=_gather_candidates,
+        embedder=embedder, purpose=purpose, actor_filter=actor_filter,
+    )
+
+
+def _bridge_expand(conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map, *,
+                   live, ctx, gate, now, deadline, precise, terms, source_filter, section_filter, allow_private,
+                   actor_filter=""):
+    return retrieval_expand._bridge_expand(
+        conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map,
+        live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms,
+        source_filter=source_filter, section_filter=section_filter, allow_private=allow_private,
+        shell=c1.shell, gather_candidates=_gather_candidates, actor_filter=actor_filter,
     )
 
 
@@ -165,7 +180,8 @@ def _rerank_safe(candidates, cue, *, level, purpose, reranker, model, deadline, 
     return pool, metadata
 
 
-def _select_safe(candidates, pool, metadata, hits, *, query, terms, patterns, gate, level, top_k, budget):
+def _select_safe(candidates, pool, metadata, hits, *, query, terms, patterns, gate, level, top_k, budget,
+                 purpose="auto", offset=0):
     for item in candidates:
         raw = item["text"]
         item["text"], window = core_text.focus_window(raw, patterns)
@@ -184,23 +200,61 @@ def _select_safe(candidates, pool, metadata, hits, *, query, terms, patterns, ga
         top_vectors = set(list(hits.vectors)[:10])
         candidates = [item for item in candidates if degraded_admit(item, query, level, top_vectors, terms)]
     metadata["level"] = level
+    eff_offset = offset if (purpose == "active" and isinstance(offset, int) and not isinstance(offset, bool) and offset > 0) else 0
+    if purpose == "active":
+        all_picked = select_evidence(
+            candidates,
+            top_k=min(32, eff_offset + top_k + 1),
+            budget=budget * max(1, math.ceil((eff_offset + top_k + 1) / max(1, top_k))) if (eff_offset and budget) else budget,
+            gate=gate,
+            preferred_id=None,
+        )
+        if eff_offset > 0:
+            page_slice = all_picked[eff_offset : eff_offset + top_k]
+            page, used = [], 0
+            last_kept_idx = None
+            for rel_i, it in enumerate(page_slice):
+                if budget and used + it["tokens"] > budget:
+                    continue
+                used += it["tokens"]
+                page.append(it)
+                last_kept_idx = eff_offset + rel_i
+            next_pos = (last_kept_idx + 1) if last_kept_idx is not None else (eff_offset + len(page_slice))
+            has_more = bool(next_pos > eff_offset and next_pos <= 24 and len(all_picked) > next_pos)
+            metadata["has_more"] = has_more
+            metadata["next_offset"] = next_pos if has_more else None
+            return page
+        picked = select_evidence(candidates, top_k=top_k, budget=budget, gate=gate, preferred_id=None)
+        if len(picked) > 0 and len(picked) <= 24 and len(all_picked) > len(picked):
+            metadata["has_more"] = True
+            metadata["next_offset"] = len(picked)
+        return picked
     return select_evidence(candidates, top_k=top_k, budget=budget, gate=gate, preferred_id=None)
 
 
 def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow_private,
            embedder=None, reranker=None, model=None, source_filter="", section_filter="",
+           actor_filter="", offset=0,
            focused_query="", query_terms=(), contextual_terms=(), current_terms=(), context_anchors=(),
            suppress_work=False, current_user_text="", level=None,
            retrieval_profile="v2_safe", count_gray=False,
            use_prewarm=True, prewarm=None, no_trace=False, shielded=False, **_ignored):
     if retrieval_profile not in c1.PROFILES:
         raise ValueError("invalid retrieval_profile")
+    eff_actor = actor_filter.strip() if (purpose == "active" and isinstance(actor_filter, str)) else ""
+    eff_offset = 0
+    if purpose == "active":
+        if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= 24):
+            raise ValueError("invalid offset")
+        eff_offset = offset
+    if eff_actor and (len(eff_actor) > 48 or "\x00" in eff_actor):
+        raise ValueError("invalid actor_filter")
     live = retrieval_profile != "v2_safe"
     if level == "L3":
         embedder = reranker = None
     elif level == "L2":
         reranker = None
-    if not query or security.contains_credential(query, focused_query, source_filter, section_filter):
+    if not query or security.contains_credential(query, focused_query, source_filter, section_filter, eff_actor):
         return [], {"embed_ms": 0.0, "embed_fallback": None, "rerank_prep_ms": 0.0}
     active_lookup = purpose == "active" and allow_private is True and level in ("L0", "L1")
     ctx = dict(context, allow_private=allow_private, suppress_work=suppress_work)
@@ -211,7 +265,7 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
     cache_key = None
     if use_prewarm and prewarm is None and (embedder or reranker):
         cache_key = prewarm_key(conn, query, retrieval_profile)
-    rank_key = cache_key if not focused_query or focused_query == query else None
+    rank_key = cache_key if (not focused_query or focused_query == query) and not eff_actor and eff_offset == 0 else None
     embed_meta = {}
     qv_box = []
     embed_mode = route_embed_mode(query, purpose)
@@ -236,7 +290,11 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
                           now=now, current_user_text=current_user_text,
                           source_filter=source_filter, section_filter=section_filter, allow_private=allow_private)
     if not hits.ids:
-        return [], {**embed_meta, "rerank_prep_ms": 0.0}
+        empty_meta = {**embed_meta, "rerank_prep_ms": 0.0}
+        if purpose == "active" and eff_offset > 0:
+            empty_meta["has_more"] = False
+            empty_meta["next_offset"] = None
+        return [], empty_meta
     precise = core_text.query_terms(query)[0]
     terms = set(precise) | set(query_terms)
     candidates = _gather_candidates(
@@ -265,7 +323,33 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
             conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map,
             live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms,
             source_filter=source_filter, section_filter=section_filter, allow_private=allow_private,
+            embedder=embedder, purpose=purpose, actor_filter=eff_actor,
         )
+
+    if (
+        live
+        and purpose == "active"
+        and level in ("L0", "L1")
+        and candidates
+        and deadline - time.monotonic() > 0.15
+        and (MULTI_CUE_RE.search(query) or _PARTIAL_ROUTE_RE.search(query))
+    ):
+        _bridge_expand(
+            conn, query, qv, candidates, raw_ids, raw_mat, raw_vec_map,
+            live=live, ctx=ctx, gate=gate, now=now, deadline=deadline, precise=precise, terms=terms,
+            source_filter=source_filter, section_filter=section_filter, allow_private=allow_private,
+            actor_filter=eff_actor,
+        )
+
+    if purpose == "active" and eff_actor:
+        candidates = [
+            c for c in candidates
+            if classify_actor(
+                [eff_actor],
+                c.get("_actor") if "_actor" in c else c.get("actor"),
+                c.get("_raw_text") or c["text"],
+            ) in ("match_speaker", "match_3p_mention")
+        ]
 
     cue = (focused_query or query)[:220]
     if live:
@@ -276,14 +360,15 @@ def recall(conn, query, *, purpose, top_k, budget, deadline, now, context, allow
             reranker=reranker, model=model, deadline=deadline, gate=gate, successors=hits.links,
             preferred=None, terms=terms, top_k=top_k,
             budget=budget, stitch=lambda item: _stitch_fragments(conn, item, ctx), count_gray=count_gray,
-            cache_key=rank_key, prewarm=prewarm, raw_vec_map=raw_vec_map, now=now)
+            cache_key=rank_key, prewarm=prewarm, raw_vec_map=raw_vec_map, now=now,
+            actor_filter=eff_actor, offset=eff_offset)
     else:
         pool, metadata = _rerank_safe(candidates, cue, level=level, purpose=purpose, reranker=reranker,
                                       model=model, deadline=deadline, cache_key=rank_key, prewarm=prewarm)
         patterns = core_text.window_patterns(anchors=context_anchors, current_terms=current_terms,
                                      query_terms=query_terms or core_text.query_terms(focused_query or query)[0] or [query])
         picked = _select_safe(candidates, pool, metadata, hits, query=query, terms=terms, patterns=patterns,
-                              gate=gate, level=level, top_k=top_k, budget=budget)
+                              gate=gate, level=level, top_k=top_k, budget=budget, purpose=purpose, offset=eff_offset)
     metadata.update(embed_meta)
     return _shape_recall(conn, picked, metadata, query=query, ctx=ctx, live=live, patterns=patterns, purpose=purpose,
                          budget=budget, deadline=deadline)

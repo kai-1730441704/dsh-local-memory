@@ -1681,3 +1681,720 @@ test('dsh-auto-recall: Wave 0 latent bug fixes and mirrored contract parity', as
   assert.match(zhPrevFmt.text, /\n  ‹小明: 你周末想去哪里玩？/u);
   assert.doesNotMatch(zhPrevFmt.text, /‹小明:.*小明：/u);
 });
+
+test('dsh-auto-recall: Wave 1B active-tool {actor, offset} pagination (#15-JS) and drop_filter hint (#16-subset)', async () => {
+  const activeToolMod = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'active-tool.js'));
+  const { createPrivacy } = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'privacy.js'));
+  const { fingerprint } = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'message.js'));
+  const limits = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'limits.js'));
+  const render = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'search-render.js'));
+  const qwen = await importFile(path.join(AUTO_RECALL_DIR, 'lib', 'qwen-tokens.js'));
+
+  // Zero exported /g or /y RegExp in Wave 1B modules.
+  const evidence = await importFile(path.join(AUTO_RECALL_DIR, 'evidence.js'));
+  for (const mod of [activeToolMod, render, evidence]) {
+    for (const [key, val] of Object.entries(mod)) {
+      if (val instanceof RegExp) {
+        assert.equal(val.global, false, `Exported RegExp ${key} must not have /g`);
+        assert.equal(val.sticky, false, `Exported RegExp ${key} must not have /y`);
+      }
+    }
+  }
+
+  function makeHarness(onRecall) {
+    let tool = null;
+    const calls = [];
+    const runtimeConfig = {
+      enabled: true,
+      activeRecallEnabled: true,
+      activeTokenBudgetEnabled: true,
+      paused: false,
+      privateMode: false,
+      shadow: false,
+      allowPrivateRecall: false,
+      retrieval_profile: 'c1',
+      privateKeywords: ['secret-diary-token'],
+    };
+    const ctx = {
+      get: () => undefined,
+      tools: { register(def) { tool = def; } },
+    };
+    const privacy = createPrivacy({ ctx, runtimeConfig, isV2: () => true });
+    const counters = { privacyRevision: 1 };
+    const turnRequests = new WeakMap();
+    const recallByTurn = new WeakMap();
+    const worker = {
+      getState: () => 'READY',
+      getForgetEpoch: () => 7,
+      isForgetFrozen: () => false,
+      call: async (method, payload) => {
+        calls.push({ method, payload });
+        return onRecall(payload);
+      },
+    };
+    const sync = activeToolMod.createActiveTool({
+      adoption: { stage() {} },
+      ctx,
+      config: {},
+      runtimeConfig,
+      counters,
+      turnRequests,
+      recallByTurn,
+      getWorker: () => worker,
+      isQqOrigin: () => false,
+      resolveMoodExposure: privacy.resolveMoodExposure,
+      matchesPrivateKeyword: privacy.matchesPrivateKeyword,
+      filterAllowedRecallItems: privacy.filterAllowedRecallItems,
+      containsCredential: privacy.containsCredential,
+      pushTrace: () => {},
+    });
+    sync();
+    const mkTurn = (turnId, content, autoRecall = null) => {
+      const turn = { id: turnId, role: 'user', source: { kind: 'user' }, content };
+      const session = {
+        id: 'sess-w1b',
+        replaceGeneration: 1,
+        deriveMessages: () => [turn],
+      };
+      const fp = fingerprint(turn);
+      const exposure = privacy.resolveMoodExposure(session.id, { readOnly: true });
+      const recall = autoRecall
+        ? {
+          ...autoRecall,
+          fp,
+          forgetEpoch: 7,
+          authVersion: exposure.authVersion,
+          recallCacheKey: exposure.recallCacheKey,
+        }
+        : null;
+      if (recall) recallByTurn.set(turn, recall);
+      turnRequests.set(session, {
+        turnId,
+        generation: 1,
+        sessionId: session.id,
+        fp,
+        revision: counters.privacyRevision,
+        ended: false,
+        streamObserved: true,
+        recall,
+      });
+      return { session, sessionId: session.id, replaceGeneration: 1 };
+    };
+    return { tool, calls, mkTurn };
+  }
+
+  const mkChunk = (id, speaker, text, rr = 0.88) => ({
+    id,
+    mem_id: Number(id.replace(/\D/g, '')) || 1,
+    status: 'live',
+    privacy: 'normal',
+    zone: 'daily',
+    source: `sessions/${id}.md`,
+    subject: speaker || 'Studio',
+    heading: 'Session Notes',
+    heading_full: 'Studio > Session Notes',
+    speaker,
+    observed_at: Date.parse('2023-05-18T12:00:00Z') / 1000,
+    provenance: 'd',
+    text,
+    retrieval_rank: 1,
+    routes: ['vector', 'fts'],
+    parts: {
+      c1: true,
+      rr,
+      cos: 0.78,
+      fts: 0.60,
+      rr_evidence: { best: rr, best_other_source: 0.40, pool_size: 6 },
+    },
+  });
+
+  // 1. Schema check for actor (max 48 chars matching Python worker) & offset (additionalProperties: false, required: ['query']).
+  const schemaHarness = makeHarness(async () => ({ recall_state: 'complete', forgetEpoch: 7, items: [] }));
+  const { parameters } = schemaHarness.tool;
+  const expectedActorMax = Math.min(limits.ACTIVE_FILTER_CHARS, 48);
+  assert.equal(expectedActorMax, 48);
+  assert.equal(parameters.additionalProperties, false);
+  assert.deepEqual(parameters.required, ['query']);
+  assert.deepEqual(parameters.properties.actor, {
+    type: 'string',
+    minLength: 1,
+    maxLength: expectedActorMax,
+    description: parameters.properties.actor.description,
+  });
+  assert.deepEqual(parameters.properties.offset, {
+    type: 'integer',
+    minimum: 0,
+    maximum: 24,
+    description: parameters.properties.offset.description,
+  });
+
+  // 2. Invalid actor (incl. 49-char > 48 cap) / offset rejection -> status: 'invalid_query' (0 RPC calls).
+  const invalidCases = [
+    { query: 'pottery', actor: '' },
+    { query: 'pottery', actor: '   ' },
+    { query: 'pottery', actor: 42 },
+    { query: 'pottery', actor: 'Caro\0line' },
+    { query: 'pottery', actor: 'a'.repeat(49) },
+    { query: 'pottery', offset: -1 },
+    { query: 'pottery', offset: 25 },
+    { query: 'pottery', offset: 1.5 },
+    { query: 'pottery', offset: '5' },
+    { query: 'pottery', offset: NaN },
+    { query: 'pottery', offset: null },
+  ];
+  for (const args of invalidCases) {
+    const exec = schemaHarness.mkTurn('u-invalid', 'What pottery notes exist?');
+    const res = await schemaHarness.tool.execute(args, exec);
+    assert.deepEqual(res, { status: 'invalid_query' }, `Expected invalid_query for ${JSON.stringify(args)}`);
+  }
+  assert.equal(schemaHarness.calls.length, 0);
+
+  // 3. Privacy & credential check on actor -> status: 'blocked' (never hits worker).
+  for (const badActor of ['secret-diary-token', 'sk-live1234567890abcdef']) {
+    const exec = schemaHarness.mkTurn('u-priv', 'What pottery notes exist?');
+    const res = await schemaHarness.tool.execute({ query: 'pottery', actor: badActor }, exec);
+    assert.deepEqual(res, { status: 'blocked' });
+  }
+  assert.equal(schemaHarness.calls.length, 0);
+
+  // 4. S1_CONTEXT_SUFFICIENT bypass for actor and offset > 0, plus forwarding & pagination fields.
+  const s1Harness = makeHarness(async (payload) => {
+    if (payload.offset === 5) {
+      return {
+        recall_state: 'complete',
+        forgetEpoch: 7,
+        has_more: true,
+        next_offset: 6,
+        items: [mkChunk('c:201', 'Caroline', 'Caroline threw a celadon pottery bowl in the second session.')],
+      };
+    }
+    return {
+      recall_state: 'complete',
+      forgetEpoch: 7,
+      has_more: true,
+      next_offset: 2,
+      items: [
+        mkChunk('c:101', 'Caroline', 'Caroline glazes stoneware pottery mugs every Saturday.'),
+        mkChunk('c:102', 'Melanie', 'Melanie visited the pottery museum in spring.'),
+      ],
+    };
+  });
+  const s1Auto = {
+    hintState: 'S1',
+    items: [{
+      id: 'auto:1',
+      tier: 'A',
+      excerpt: false,
+      answersCurrentTurn: true,
+      text: 'Caroline pottery studio meets on Saturdays.',
+    }],
+  };
+  const s1Exec = s1Harness.mkTurn('u-s1', 'Tell me about Caroline pottery.', s1Auto);
+  // Unfiltered unpaginated hits S1_CONTEXT_SUFFICIENT.
+  const blockedByS1 = await s1Harness.tool.execute({ query: 'pottery' }, s1Exec);
+  assert.deepEqual(blockedByS1, { status: 'already_loaded', code: 'S1_CONTEXT_SUFFICIENT' });
+  assert.equal(s1Harness.calls.length, 0);
+
+  // Actor filter bypasses S1, forwards actor_filter (omitting offset), filters out Melanie via inScope, emits hasMore/nextOffset.
+  const actorRes = await s1Harness.tool.execute({ query: 'pottery', actor: 'Caroline' }, s1Exec);
+  assert.equal(actorRes.status, 'found');
+  assert.equal(actorRes.evidence.length, 1);
+  assert.equal(actorRes.evidence[0].id, 'c:101');
+  assert.equal(actorRes.hasMore, true);
+  assert.equal(actorRes.nextOffset, 2);
+  assert.equal(actorRes.offset, undefined);
+  assert.equal(actorRes.hint, undefined);
+  assert.equal(s1Harness.calls[0].payload.actor_filter, 'Caroline');
+  assert.equal(Object.hasOwn(s1Harness.calls[0].payload, 'offset'), false);
+
+  // offset > 0 bypasses S1, uses distinct cacheKey, forwards offset (omitting actor_filter), emits offset/hasMore/nextOffset.
+  const page2Res = await s1Harness.tool.execute({ query: 'pottery', offset: 5 }, s1Exec);
+  assert.equal(page2Res.status, 'found');
+  assert.equal(page2Res.evidence.length, 1);
+  assert.equal(page2Res.evidence[0].id, 'c:201');
+  assert.equal(page2Res.hasMore, true);
+  assert.equal(page2Res.nextOffset, 6);
+  assert.equal(page2Res.offset, 5);
+  assert.equal(s1Harness.calls[1].payload.offset, 5);
+  assert.equal(Object.hasOwn(s1Harness.calls[1].payload, 'actor_filter'), false);
+
+  // Repeated identical {actor, offset} call hits turn cache without another worker RPC.
+  const cachedPage2 = await s1Harness.tool.execute({ query: 'pottery', offset: 5 }, s1Exec);
+  assert.equal(cachedPage2.status, 'found');
+  assert.equal(s1Harness.calls.length, 2);
+
+  // 4b. P1-6: k:8 -> ACTIVE_RESULT_LIMIT(5) truncation recalculates exact nextOffset: 5 (never skips items 6..8).
+  const k8Harness = makeHarness(async () => ({
+    recall_state: 'complete',
+    forgetEpoch: 7,
+    has_more: true,
+    next_offset: 8,
+    items: Array.from({ length: 8 }, (_, i) => mkChunk(
+      `c:${301 + i}`,
+      'Caroline',
+      `Session ${i + 1}: Caroline recorded pottery kiln glaze test #${i + 1}.`,
+      0.92 - i * 0.01,
+    )),
+  }));
+  const k8Res = await k8Harness.tool.execute(
+    { query: 'pottery glaze' },
+    k8Harness.mkTurn('u-k8', 'Show all pottery glaze tests.'),
+  );
+  assert.equal(k8Res.status, 'found');
+  assert.equal(k8Res.evidence.length, 5);
+  assert.equal(k8Res.hasMore, true);
+  assert.equal(k8Res.nextOffset, 5);
+  const k8Rendered = render.renderBoundedSearchResult(k8Res, true);
+  assert.ok(Buffer.byteLength(k8Rendered) <= 2048);
+  assert.ok(qwen.estimateTokens(k8Rendered) <= 680);
+
+  // Also when worker has_more is false but returned 8 valid items truncated to 5 by JS limit -> still emits nextOffset: 5.
+  const k8NoMoreHarness = makeHarness(async () => ({
+    recall_state: 'complete',
+    forgetEpoch: 7,
+    has_more: false,
+    items: Array.from({ length: 8 }, (_, i) => mkChunk(
+      `c:${321 + i}`,
+      'Caroline',
+      `Note ${i + 1}: Caroline tested stoneware pottery clay batch #${i + 1}.`,
+      0.90 - i * 0.01,
+    )),
+  }));
+  const k8NoMoreRes = await k8NoMoreHarness.tool.execute(
+    { query: 'stoneware pottery' },
+    k8NoMoreHarness.mkTurn('u-k8-nm', 'Show stoneware pottery clay batches.'),
+  );
+  assert.equal(k8NoMoreRes.status, 'found');
+  assert.equal(k8NoMoreRes.evidence.length, 5);
+  assert.equal(k8NoMoreRes.hasMore, true);
+  assert.equal(k8NoMoreRes.nextOffset, 5);
+
+  // 4b2. P1-New: when worker skipped over-budget items and returned next_offset > offset + items.length, preserve worker next_offset.
+  const skipBudgetHarness = makeHarness(async () => ({
+    recall_state: 'complete',
+    forgetEpoch: 7,
+    has_more: true,
+    next_offset: 7,
+    items: [mkChunk('c:106', 'Caroline', 'Caroline completed stoneware pottery kiln glazing session six.')],
+  }));
+  const skipBudgetRes = await skipBudgetHarness.tool.execute(
+    { query: 'stoneware pottery', offset: 5 },
+    skipBudgetHarness.mkTurn('u-skip-budget', 'Show next stoneware pottery page.'),
+  );
+  assert.equal(skipBudgetRes.status, 'found');
+  assert.equal(skipBudgetRes.evidence.length, 1);
+  assert.equal(skipBudgetRes.hasMore, true);
+  assert.equal(skipBudgetRes.nextOffset, 7);
+  assert.equal(skipBudgetRes.offset, 5);
+
+  // 4b3. P2-A: single protected [photo:...] item near 1360 B survives when adding hasMore/nextOffset would exceed LIMIT (no oscillation to no_match).
+  const nearLimitBody = `陶艺窑炉烧制记录：${'青瓷茶碗釉色曲线温度实测记录数据，'.repeat(20)}釉色实测补录：[photo: 龙泉粉青茶碗出窑实拍图]`;
+  assert.ok(nearLimitBody.length < 900);
+  const oscHarness = makeHarness(async () => ({
+    recall_state: 'complete',
+    forgetEpoch: 7,
+    has_more: true,
+    next_offset: 1,
+    items: [mkChunk('c:601', 'Caroline', nearLimitBody, 0.92)],
+  }));
+  const oscRes = await oscHarness.tool.execute(
+    { query: '青瓷茶碗' },
+    oscHarness.mkTurn('u-osc', '青瓷茶碗的烧制记录是什么？'),
+  );
+  const oscRendered = render.renderBoundedSearchResult(oscRes, true);
+  assert.equal(oscRes.status, 'found');
+  assert.deepEqual(oscRes.evidence.map((e) => e.id), ['c:601']);
+  assert.equal(oscRes.hasMore, undefined);
+  assert.ok(Buffer.byteLength(oscRendered) <= 1360);
+  assert.ok(
+    Buffer.byteLength(oscRendered) > 1330,
+    `Expected near-LIMIT payload (> 1330 B) to exercise +30 B overflow guard, got ${Buffer.byteLength(oscRendered)} B`,
+  );
+
+  // 4c. P2-2: unfiltered offset > 0 keeps focusNames anchor enforcement, and actorMatcher aligns first-token speaker parity.
+  const scopeHarness = makeHarness(async () => ({
+    recall_state: 'complete',
+    forgetEpoch: 7,
+    has_more: false,
+    items: [
+      {
+        ...mkChunk('c:401', 'Caroline', 'Updated svg-effects.md gaussian blur filter settings.'),
+        source: 'docs/svg-effects.md',
+        heading_full: 'svg-effects.md > Blur',
+      },
+      {
+        ...mkChunk('c:402', 'Caroline', 'Unrelated pottery studio weekend schedule notes.'),
+        source: 'notes/pottery.md',
+        heading_full: 'Studio > Schedule',
+      },
+    ],
+  }));
+  const focusOffsetRes = await scopeHarness.tool.execute(
+    { query: 'svg-effects.md filter', offset: 1 },
+    scopeHarness.mkTurn('u-focus-off', 'Check svg-effects.md filter details.'),
+  );
+  assert.equal(focusOffsetRes.status, 'found');
+  assert.deepEqual(focusOffsetRes.evidence.map((e) => e.id), ['c:401']);
+
+  const firstTokenHarness = makeHarness(async () => ({
+    recall_state: 'complete',
+    forgetEpoch: 7,
+    has_more: false,
+    items: [
+      mkChunk('c:501', 'Caroline', 'Painted a celadon tea bowl at the ceramic studio.'),
+      mkChunk('c:502', 'Caroline Smith', 'Fired stoneware mugs at the ceramic studio on Sunday.'),
+      mkChunk('c:503', 'Caroline Jones', 'Bought acrylic brushes at the ceramic studio.'),
+    ],
+  }));
+  const fullToFirst = await firstTokenHarness.tool.execute(
+    { query: 'studio', actor: 'Caroline Smith' },
+    firstTokenHarness.mkTurn('u-ft-1', 'What did Caroline Smith do at the studio?'),
+  );
+  assert.equal(fullToFirst.status, 'found');
+  assert.deepEqual(fullToFirst.evidence.map((e) => e.id).sort(), ['c:501', 'c:502']);
+  const firstToFull = await firstTokenHarness.tool.execute(
+    { query: 'studio', actor: 'Caroline' },
+    firstTokenHarness.mkTurn('u-ft-2', 'What did Caroline do at the studio?'),
+  );
+  assert.equal(firstToFull.status, 'found');
+  assert.deepEqual(firstToFull.evidence.map((e) => e.id).sort(), ['c:501', 'c:502', 'c:503']);
+
+  // 5. #16-subset & P1-6: hint: { retry: 'drop_filter' } emitted ONLY on filtered no_match, NEVER paired with hasMore/nextOffset.
+  const hintHarness = makeHarness(async (payload) => {
+    if (payload.query.includes('deadline')) {
+      return { recall_state: 'deadline', forgetEpoch: 7, items: [] };
+    }
+    return { recall_state: 'complete', forgetEpoch: 7, has_more: true, next_offset: 3, items: [] };
+  });
+  for (const filteredArgs of [
+    { query: 'pottery kiln', actor: 'Caroline' },
+    { query: 'pottery kiln', source: 'studio.md' },
+    { query: 'pottery kiln', section: '6.4' },
+  ]) {
+    const exec = hintHarness.mkTurn(`u-hint-${Object.keys(filteredArgs)[1]}`, 'Where is the pottery kiln?');
+    const res = await hintHarness.tool.execute(filteredArgs, exec);
+    assert.equal(res.status, 'no_match');
+    assert.deepEqual(res.hint, { retry: 'drop_filter' });
+    assert.equal(res.hasMore, undefined);
+    assert.equal(res.nextOffset, undefined);
+  }
+  // Unfiltered no_match (offset=0 and offset=5 without source/section/actor) MUST NOT emit hint.
+  const unfilt0 = await hintHarness.tool.execute(
+    { query: 'pottery kiln' },
+    hintHarness.mkTurn('u-unfilt-0', 'Where is the pottery kiln?'),
+  );
+  assert.equal(unfilt0.status, 'no_match');
+  assert.equal(unfilt0.hint, undefined);
+
+  const unfiltPage = await hintHarness.tool.execute(
+    { query: 'pottery kiln', offset: 5 },
+    hintHarness.mkTurn('u-unfilt-5', 'Where is the pottery kiln?'),
+  );
+  assert.equal(unfiltPage.status, 'no_match');
+  assert.equal(unfiltPage.offset, 5);
+  assert.equal(unfiltPage.hint, undefined);
+
+  // Filtered deadline timeout MUST NOT emit drop_filter hint.
+  const timeoutRes = await hintHarness.tool.execute(
+    { query: 'deadline kiln', actor: 'Caroline' },
+    hintHarness.mkTurn('u-timeout', 'Where is the deadline kiln?'),
+  );
+  assert.equal(timeoutRes.hint, undefined);
+
+  // 6. search-render: byte-identical unpaginated output, pagination budget caps (1360/2048 B & 480/680 tok), and hint cap.
+  const baseSingle = {
+    status: 'found',
+    requestId: 'req-legacy',
+    evidence: [{
+      id: 'leg:1',
+      source: 'notes/pottery.md',
+      heading: 'Kiln',
+      text: 'Stoneware glaze fires cleanly at cone 6.',
+      rank: 1,
+      tier: 'A',
+      excerpt: false,
+    }],
+  };
+  const legacyRendered = render.boundedSearch(baseSingle, true);
+  const expectedUnpaginated = JSON.stringify({
+    status: 'found',
+    requestId: 'req-legacy',
+    evidence: [{
+      id: 'leg:1',
+      source: 'notes/pottery.md',
+      heading: 'Kiln',
+      text: 'Stoneware glaze fires cleanly at cone 6.',
+      rank: 1,
+      tier: 'A',
+      excerpt: false,
+    }],
+    note: 'old→new;rel-date=row;h/q/i≠fact;wrong-speaker/omitted→unverified;list all',
+  });
+  assert.equal(legacyRendered.rendered, expectedUnpaginated);
+  // Explicitly falsy pagination fields (hasMore: false, offset: 0) produce the exact same byte-identical output.
+  assert.equal(
+    render.boundedSearch({ ...baseSingle, hasMore: false, nextOffset: 5, offset: 0 }, true).rendered,
+    expectedUnpaginated,
+  );
+
+  // Paginated <= 3 large items stay strictly within 1360 B / 480 tok while preserving hasMore/nextOffset/offset.
+  const paged3 = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-p3',
+    hasMore: true,
+    nextOffset: 8,
+    offset: 5,
+    evidence: [1, 2, 3].map((n) => ({
+      id: `p3:${n}`,
+      source: `sessions/s${n}.md`,
+      heading: `Session ${n}`,
+      text: `Entry ${n}: ` + 'stoneware glaze firing notes '.repeat(14),
+      rank: n,
+      tier: 'A',
+      excerpt: false,
+    })),
+  }, true);
+  assert.ok(paged3.value.evidence.length <= 3);
+  assert.equal(paged3.value.hasMore, true);
+  assert.equal(paged3.value.nextOffset, 8);
+  assert.equal(paged3.value.offset, 5);
+  assert.ok(Buffer.byteLength(paged3.rendered) <= 1360);
+  assert.ok(qwen.estimateTokens(paged3.rendered) <= 480);
+  assert.equal(render.renderBoundedSearchResult(paged3.value, true), paged3.rendered);
+
+  // Paginated 4-5 items stay strictly within 2048 B / 680 tok while preserving hasMore/nextOffset.
+  const paged5 = render.boundedSearch({
+    status: 'found',
+    requestId: 'req-p5',
+    hasMore: true,
+    nextOffset: 5,
+    evidence: [1, 2, 3, 4, 5].map((n) => ({
+      id: `p5:${n}`,
+      source: `sessions/s${n}.md`,
+      heading: `Session ${n}`,
+      text: `Hop ${n}: detailed studio pottery observation about stoneware bowls, kiln schedules, and glaze color tests for session ${n}.`,
+      rank: n,
+      tier: 'A',
+      excerpt: false,
+    })),
+  }, true);
+  assert.ok(paged5.value.evidence.length >= 4 && paged5.value.evidence.length <= 5);
+  assert.equal(paged5.value.hasMore, true);
+  assert.equal(paged5.value.nextOffset, 5);
+  assert.equal(paged5.value.offset, undefined);
+  assert.ok(Buffer.byteLength(paged5.rendered) <= 2048);
+  assert.ok(qwen.estimateTokens(paged5.rendered) <= 680);
+  assert.equal(render.renderBoundedSearchResult(paged5.value, true), paged5.rendered);
+
+  // Hint is preserved on no_match, NEVER paired with contradictory hasMore/nextOffset, omitted on found, and bounded by LIMIT.
+  const hintNoMatch = render.boundedSearch({
+    status: 'no_match',
+    requestId: 'req-h1',
+    evidence: [],
+    hasMore: true,
+    nextOffset: 5,
+    hint: { retry: 'drop_filter' },
+  }, true);
+  assert.deepEqual(hintNoMatch.value.hint, { retry: 'drop_filter' });
+  assert.equal(hintNoMatch.value.hasMore, undefined);
+  assert.equal(hintNoMatch.value.nextOffset, undefined);
+  assert.ok(Buffer.byteLength(hintNoMatch.rendered) <= 1360);
+  assert.equal(render.renderBoundedSearchResult(hintNoMatch.value, true), hintNoMatch.rendered);
+
+  const hintOnFound = render.boundedSearch({
+    ...baseSingle,
+    hint: { retry: 'drop_filter' },
+  }, true);
+  assert.equal(hintOnFound.value.hint, undefined);
+
+  const hintOversizedReq = render.boundedSearch({
+    status: 'no_match',
+    requestId: 'r'.repeat(1310),
+    evidence: [],
+    hint: { retry: 'drop_filter' },
+  }, false);
+  assert.equal(hintOversizedReq.value.hint, undefined);
+  assert.ok(Buffer.byteLength(hintOversizedReq.rendered) <= 1360);
+});
+
+test('dsh-auto-recall: Wave 1B evidence premise_flags gating (#14-JS)', async () => {
+  const evidence = await importFile(path.join(AUTO_RECALL_DIR, 'evidence.js'));
+  const query = 'When did Caroline attend the pottery workshop?';
+  const mkItem = (rr, premiseFlags, overrides = {}) => ({
+    id: `chunk:pf-${rr}-${premiseFlags.join('_') || 'clean'}`,
+    mem_id: 980,
+    kind: 'fact',
+    subject: 'Pottery',
+    heading: 'Session 3',
+    text: 'Caroline attended the pottery workshop on Tuesday afternoon.',
+    retrieval_rank: 1,
+    routes: ['vector', 'fts'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr,
+      cos: 0.72,
+      fts: 0.55,
+      rr_evidence: {
+        best: rr,
+        best_other_source: 0.40,
+        pool_size: 6,
+        premise_flags: premiseFlags,
+      },
+    },
+    ...overrides,
+  });
+
+  // 1. Clean premise_flags: [] passes straight through as Tier A rrFastPass.
+  const clean = evidence.gradeRecallItems([mkItem(0.70, [])], query, query, { intent: 3 });
+  assert.equal(clean.items.length, 1);
+  assert.equal(clean.items[0].tier, 'A');
+  assert.equal(clean.items[0].rrFastPass, true);
+
+  // 2. Hard premise conflicts: temporal_conflict, digit_conflict, unmatched_proper_entity.
+  for (const flag of ['temporal_conflict', 'digit_conflict', 'unmatched_proper_entity']) {
+    // rr < 0.72 rejected with premise_conflict.
+    const low = evidence.gradeRecallItems([mkItem(0.71, [flag])], query, query, { intent: 3 });
+    assert.equal(low.items.length, 0, `${flag} at rr=0.71 should be rejected`);
+    assert.equal(low.rejectedReasons.premise_conflict, 1);
+
+    // Strong exact correction survives rr < 0.72 (blocks rrFastPass, still Tier A via correction).
+    const corr = evidence.gradeRecallItems(
+      [mkItem(0.68, [flag], { kind: 'correction' })],
+      query,
+      query,
+      { intent: 3 },
+    );
+    assert.equal(corr.items.length, 1, `strong exact correction should survive ${flag}`);
+    assert.equal(corr.items[0].tier, 'A');
+    assert.equal(corr.items[0].rrFastPass, undefined);
+
+    // 0.72 <= rr < 0.85 survives rejection but blocks rrFastPass (downgrades to Tier B).
+    const mid = evidence.gradeRecallItems([mkItem(0.84, [flag])], query, query, { intent: 3 });
+    assert.equal(mid.items.length, 1, `${flag} at rr=0.84 should downgrade to Tier B`);
+    assert.equal(mid.items[0].tier, 'B');
+    assert.equal(mid.items[0].rrFastPass, undefined);
+
+    // rr >= 0.85 allows rrFastPass -> Tier A.
+    const high = evidence.gradeRecallItems([mkItem(0.85, [flag])], query, query, { intent: 3 });
+    assert.equal(high.items.length, 1, `${flag} at rr=0.85 should admit Tier A`);
+    assert.equal(high.items[0].tier, 'A');
+    assert.equal(high.items[0].rrFastPass, true);
+  }
+
+  // 2b. P2-1: boundary, paraphrased correction, and verifiedLiteral are exempt from premise_conflict rejection.
+  const boundaryExempt = evidence.gradeRecallItems(
+    [mkItem(0.58, ['temporal_conflict'], { kind: 'boundary' })],
+    query,
+    query,
+    { intent: 3 },
+  );
+  assert.equal(boundaryExempt.items.length, 1);
+  assert.equal(boundaryExempt.items[0].tier, 'B');
+  assert.equal(boundaryExempt.rejectedReasons.premise_conflict, undefined);
+
+  const paraphrasedCorr = evidence.gradeRecallItems(
+    [mkItem(0.58, ['unmatched_proper_entity'], { kind: 'correction', retrieval_rank: 5 })],
+    query,
+    query,
+    { intent: 3 },
+  );
+  assert.equal(paraphrasedCorr.items.length, 1);
+  assert.equal(paraphrasedCorr.items[0].tier, 'B');
+  assert.equal(paraphrasedCorr.rejectedReasons.premise_conflict, undefined);
+
+  const literalQuery = 'Set port=16379 for staging?';
+  const verifiedLitExempt = evidence.gradeRecallItems(
+    [{
+      id: 'chunk:pf-lit',
+      mem_id: 982,
+      kind: 'fact',
+      subject: 'Staging Proxy',
+      heading: 'Config',
+      text: 'Use port=16379 for the staging listener.',
+      fts_rank: 1,
+      retrieval_rank: 1,
+      routes: ['fts'],
+      zone: 'work',
+      privacy: 'normal',
+      parts: {
+        c1: true,
+        literal: true,
+        rr: 0.35,
+        cos: 0.45,
+        fts: 0.80,
+        rr_evidence: {
+          best: 0.35,
+          best_other_source: 0.20,
+          margin: 3.2,
+          premise_flags: ['digit_conflict'],
+        },
+      },
+    }],
+    literalQuery,
+    literalQuery,
+    { intent: 3 },
+  );
+  assert.equal(verifiedLitExempt.items.length, 1);
+  assert.equal(verifiedLitExempt.items[0].tier, 'A');
+  assert.equal(verifiedLitExempt.rejectedReasons.premise_conflict, undefined);
+
+  // 3. polarity_conflict: rr < 0.65 suppresses rrFastPass & Tier C; rr >= 0.65 passes cleanly.
+  const tierCPolarityBase = {
+    id: 'chunk:pol-tierc',
+    mem_id: 981,
+    kind: 'fact',
+    subject: 'Studio Schedule',
+    heading: 'Notes',
+    text: 'The ceramic kiln runs on weekends.',
+    retrieval_rank: 1,
+    routes: ['vector'],
+    zone: 'daily',
+    privacy: 'normal',
+    parts: {
+      c1: true,
+      rr: 0.60,
+      cos: 0.52,
+      fts: 0.0,
+      rr_evidence: {
+        best: 0.60,
+        best_other_source: 0.55,
+        pool_size: 6,
+        premise_flags: ['polarity_conflict'],
+      },
+    },
+  };
+  const polLowTierC = evidence.gradeRecallItems([tierCPolarityBase], query, query, { intent: 3 });
+  assert.equal(polLowTierC.items.length, 0);
+
+  const polHighTierC = evidence.gradeRecallItems(
+    [{ ...tierCPolarityBase, parts: { ...tierCPolarityBase.parts, rr: 0.65 } }],
+    query,
+    query,
+    { intent: 3 },
+  );
+  assert.equal(polHighTierC.items.length, 1);
+  assert.equal(polHighTierC.items[0].tier, 'C');
+
+  const polMidTopic = evidence.gradeRecallItems([mkItem(0.64, ['polarity_conflict'])], query, query, { intent: 3 });
+  assert.equal(polMidTopic.items.length, 1);
+  assert.equal(polMidTopic.items[0].tier, 'B');
+  assert.equal(polMidTopic.items[0].rrFastPass, undefined);
+
+  const polHighTopic = evidence.gradeRecallItems([mkItem(0.65, ['polarity_conflict'])], query, query, { intent: 3 });
+  assert.equal(polHighTopic.items.length, 1);
+  assert.equal(polHighTopic.items[0].tier, 'A');
+  assert.equal(polHighTopic.items[0].rrFastPass, true);
+
+  // 4. activeLookup: true is completely exempt from premise_flags gating.
+  const activeExempt = evidence.gradeRecallItems(
+    [mkItem(0.68, ['temporal_conflict', 'digit_conflict', 'unmatched_proper_entity', 'polarity_conflict'])],
+    query,
+    query,
+    { intent: 3, activeLookup: true },
+  );
+  assert.equal(activeExempt.items.length, 1);
+  assert.equal(activeExempt.items[0].tier, 'A');
+  assert.equal(activeExempt.items[0].rrFastPass, true);
+});

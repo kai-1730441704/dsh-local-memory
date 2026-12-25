@@ -30,18 +30,18 @@ function hasProtectedText(text) {
   return protectedText.test(text) || protectedCaptionTag.test(text);
 }
 
+const PROTECTED_TAG_SPANS = [
+  new RegExp(photoTagPattern(), 'giu'),
+  new RegExp(captionTagPattern(), 'gu'),
+];
+
 function clipsProtectedTagSpan(original, rawStart, rawEnd) {
-  const photoRe = new RegExp(photoTagPattern(), 'giu');
-  for (const m of original.matchAll(photoRe)) {
-    const start = m.index ?? 0;
-    const end = start + m[0].length;
-    if (start < rawStart || end > rawEnd) return true;
-  }
-  const captionRe = new RegExp(captionTagPattern(), 'gu');
-  for (const m of original.matchAll(captionRe)) {
-    const start = m.index ?? 0;
-    const end = start + m[0].length;
-    if (start < rawStart || end > rawEnd) return true;
+  for (const re of PROTECTED_TAG_SPANS) {
+    for (const m of original.matchAll(re)) {
+      const start = m.index ?? 0;
+      const end = start + m[0].length;
+      if (start < rawStart || end > rawEnd) return true;
+    }
   }
   return false;
 }
@@ -121,20 +121,34 @@ export function boundedSearch(result, tokens = false, options = {}) {
   });
   const live = clean(result?.evidence).slice(0, ACTIVE_RESULT_LIMIT);
   const cold = clean(result?.coldMatches).slice(0, ACTIVE_RESULT_LIMIT);
+  const hasMore = result?.hasMore === true;
+  const hasNextOffset = hasMore && Number.isInteger(result?.nextOffset) && result.nextOffset >= 0;
+  const hasOffset = Number.isInteger(result?.offset) && result.offset > 0;
+  const rawHint = result?.hint && typeof result.hint === 'object' && !Array.isArray(result.hint)
+    && typeof result.hint.retry === 'string' && result.hint.retry.trim()
+    ? { retry: result.hint.retry.trim() }
+    : null;
   const evidence = [];
   const coldMatches = [];
-  const serialize = (withNote = false) => serializeForModel({
-    status: evidence.length || coldMatches.length ? 'found' : 'no_match',
-    ...(result?.requestId != null && { requestId: result.requestId }),
-    ...(Array.isArray(result?.evidence) && { evidence }),
-    ...(Array.isArray(result?.coldMatches) && { coldMatches }),
-    ...(withNote ? { note: SEARCH_NOTE } : {}),
-  });
-  const fits = (withNote = false) => {
+  const serialize = (withNote = false, withHint = false) => {
+    const found = evidence.length > 0 || coldMatches.length > 0;
+    return serializeForModel({
+      status: found ? 'found' : 'no_match',
+      ...(result?.requestId != null && { requestId: result.requestId }),
+      ...(Array.isArray(result?.evidence) && { evidence }),
+      ...(Array.isArray(result?.coldMatches) && { coldMatches }),
+      ...(found && hasMore ? { hasMore: true } : {}),
+      ...(found && hasNextOffset ? { nextOffset: result.nextOffset } : {}),
+      ...(hasOffset ? { offset: result.offset } : {}),
+      ...(!found && withHint && rawHint ? { hint: rawHint } : {}),
+      ...(withNote ? { note: SEARCH_NOTE } : {}),
+    });
+  };
+  const fits = (withNote = false, withHint = false) => {
     const multi = evidence.length > 3;
     const maxBytes = multi ? ACTIVE_MULTI_MAX_UTF8_BYTES : LIMIT;
     const maxTokens = multi ? ACTIVE_MULTI_MAX_TOKENS : ACTIVE_RENDER_MAX_TOKENS;
-    const json = serialize(withNote);
+    const json = serialize(withNote, withHint);
     return Buffer.byteLength(json) <= maxBytes
       && (tokens !== true || !hasExactQwenTokenizer() || estimateTokens(json) <= maxTokens);
   };
@@ -194,8 +208,9 @@ export function boundedSearch(result, tokens = false, options = {}) {
       evidence.splice(0, evidence.length, ...prevOrder);
     }
   }
-  const includeNote = (evidence.length > 0 || coldMatches.length > 0) && fits(true);
-  const rendered = serialize(includeNote);
+  const includeNote = (evidence.length > 0 || coldMatches.length > 0) && fits(true, false);
+  const includeHint = !evidence.length && !coldMatches.length && Boolean(rawHint) && fits(false, true);
+  const rendered = serialize(includeNote, includeHint);
   const value = JSON.parse(rendered);
   const survivingIds = (value.evidence || []).map(item => item.id);
   const archiveIds = (value.coldMatches || []).map(item => item.archive_id);

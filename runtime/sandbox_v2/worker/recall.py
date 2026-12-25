@@ -180,6 +180,16 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
         raise ValueError("sandbox recall requires a local backend")
     top_k = self._integer(params, "k", 8, 1, 50)
     budget = self._integer(params, "budget", 1200, 0, 1_000_000)
+    actor_filter = ""
+    offset = 0
+    if purpose == "active":
+        if params.get("actor_filter") is not None:
+            raw_af = self._text(params, "actor_filter", "").strip()
+            if len(raw_af) > 48 or security.contains_credential(raw_af):
+                raise JsonRpcError(-32602, "invalid actor_filter")
+            actor_filter = raw_af
+        if params.get("offset") is not None:
+            offset = self._integer(params, "offset", 0, 0, 24)
     start = time.monotonic()
     expires, _ = self._deadline(params, default_seconds=2.0 if purpose == "active" else 0.45)
     deadline = min(expires, deadline) if deadline is not None else expires
@@ -241,7 +251,7 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
                     self._conn,
                     query,
                     purpose=purpose,
-                    top_k=top_k,
+                    top_k=min(top_k, 8) if purpose == "active" else top_k,
                     level=level,
                     budget=budget,
                     deadline=deadline,
@@ -253,6 +263,8 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
                     model="0.6b" if rank else None,
                     source_filter=self._text(params, "source_filter", "") if purpose == "active" else "",
                     section_filter=self._text(params, "section_filter", "") if purpose == "active" else "",
+                    actor_filter=actor_filter,
+                    offset=offset,
                     focused_query=focused,
                     query_terms=accepted_terms("query_terms", 20),
                     current_terms=accepted_terms("current_terms", 20),
@@ -301,7 +313,10 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
         if rank and not metadata.get("prewarm_rerank_hit") and (
             metadata.get("rerank_model_used") or metadata.get("rerank_fallback")
         ):
-            self.hot_path.observe(metadata.get("rerank_ms", 0.0), metadata.get("rerank_fallback"))
+            self.hot_path.observe(
+                metadata.get("rerank_pass1_ms", metadata.get("rerank_ms", 0.0)),
+                metadata.get("rerank_fallback"),
+            )
     if not allow_private:
         items = [it for it in items if it.get("privacy") != "private"]
     assoc = {}
@@ -342,12 +357,17 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
     for item in items:
         item["spans"] = self._compute_spans(item["text"], query.split())
         item["evidence_zone_allowed"] = True
+    if purpose == "active" and offset > 0:
+        metadata.setdefault("has_more", False)
+        metadata.setdefault("next_offset", None)
     cold_matches = []
     if (
         purpose == "active"
         and not self._private(params)
         and not params.get("source_filter")
         and not params.get("section_filter")
+        and not actor_filter
+        and offset == 0
     ):
         if query and not security.contains_credential(query):
             cold_matches = [

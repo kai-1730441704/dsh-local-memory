@@ -332,6 +332,18 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
     const correction = item.kind === 'correction' && rank <= 3 && ((supports && multiple) || (strong && grounded));
     const hasVector = Number.isFinite(cos) && cos > 0;
     const rr = item.parts?.rr ?? 0;
+    const premiseFlags = !options.activeLookup && Array.isArray(pool?.premise_flags) ? pool.premise_flags : [];
+    const hardPremiseConflict = premiseFlags.some((flag) => (
+      flag === 'temporal_conflict' || flag === 'digit_conflict' || flag === 'unmatched_proper_entity'
+    ));
+    const polarityConflict = premiseFlags.includes('polarity_conflict');
+    const highStakesPremiseExempt = item.kind === 'correction'
+      || item.kind === 'boundary'
+      || item.parts?.literal === true;
+    if (hardPremiseConflict && rr < 0.72 && !highStakesPremiseExempt) {
+      rejectedReasons.premise_conflict = (rejectedReasons.premise_conflict || 0) + 1;
+      continue;
+    }
     const heading = String(fullHeading).split(/\s+>\s+/u).at(-1).trim();
     const vetoedCount = pool?.vetoed_count ?? 0;
     const vetoedBestRr = pool?.vetoed_best_rr ?? 0;
@@ -341,6 +353,7 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
     const suppressTierC = !options.activeLookup && (
       vetoedBestRr >= 0.50
       || (lowPredCov && !(vetoedCount === 0 && rr >= 0.72 && cos >= 0.68))
+      || (polarityConflict && rr < 0.65)
     );
     // NFKC can glue circled list numbers to a numeric identifier.
     if (subject && pool && item.parts?.c1 && !bounded(boundaryText,subject)
@@ -382,7 +395,8 @@ export function gradeRecallItems(items, query, currentQuery = query, options = {
         && pool.margin_over_other_source >= 1.2
         && !hasUnmatchedAsciiEntity(currentQuery, text, fullHeading)
         && !item.parts?.digit_conflict);
-    const rrFastPass = !indexOnly && !item.homonym_only && (legacyLookup || !!pool && (
+    const premiseBlocksFastPass = (hardPremiseConflict && rr < 0.85) || (polarityConflict && rr < 0.65);
+    const rrFastPass = !indexOnly && !item.homonym_only && !premiseBlocksFastPass && (legacyLookup || !!pool && (
       (rr >= .65 && topic) || (rr >= .78 && rrMarginPass
       && !pool.has_pending_correction && corroborated && !OVERVIEW_HEADING.test(heading))));
     const degraded = ['L2','L3'].includes(item.parts?.level);

@@ -25,6 +25,18 @@ import {
 import { boundedSearch, renderBoundedSearchResult } from './search-render.js';
 import { isProactiveSourceKind } from './_shared/proactive-protocol.js';
 
+const ACTIVE_ACTOR_CHARS = Math.min(ACTIVE_FILTER_CHARS, 48);
+
+function actorNameMatches(candActor, queryActor) {
+  const ca = normalizeEvidence(candActor).trim();
+  const qa = normalizeEvidence(queryActor).trim();
+  if (!ca || !qa) return false;
+  if (ca === qa) return true;
+  const cParts = ca.split(/\s+/u);
+  const qParts = qa.split(/\s+/u);
+  return Boolean(cParts.length && qParts.length && (cParts[0] === qa || qParts[0] === ca));
+}
+
 export function resolveToolDeferCapability(provider, model) {
   return ['deepseek','deepseek-account','deepseek-official'].includes(provider)
     && ['deepseek-flash','deepseek-v4-flash'].includes(model);
@@ -53,7 +65,7 @@ export function createActiveTool({ adoption,
     const attempts = new WeakMap();
     const tool = {
       name: 'dsh_memory_search',
-      description: '补查长期记忆。每轮最多四次调用、两次不同查询，每次至多五条原文。可用英文技术词或中英混合检索。若自动回忆索引或相对路径已指向具体文件和小节（如 svg-effects.md §6.4），且当前提示缺少正文，请填 source 和 section 精准调取原文。',
+      description: '补查长期记忆。每轮最多四次调用、两次不同查询，每次至多五条原文。可用英文技术词或中英混合检索。若需按人物筛选可填 actor，若返回 hasMore 可用 offset 翻页；若自动回忆索引或相对路径已指向具体文件和小节（如 svg-effects.md §6.4），且当前提示缺少正文，请填 source 和 section 精准调取原文。',
       timeoutMs: ACTIVE_TIMEOUT_MS + 500,
       parameters: {
         type: 'object', additionalProperties: false, required: ['query'],
@@ -64,6 +76,10 @@ export function createActiveTool({ adoption,
             description: '文档相对路径或文件名子串，如 svg-effects.md。' },
           section: { type: 'string', minLength: 1, maxLength: ACTIVE_FILTER_CHARS,
             description: '小节标题子串或节号，如 License Tier 或 6.4。' },
+          actor: { type: 'string', minLength: 1, maxLength: ACTIVE_ACTOR_CHARS,
+            description: '可选人物或发言人姓名过滤，如 Caroline。' },
+          offset: { type: 'integer', minimum: 0, maximum: 24,
+            description: '可选翻页偏移（0-24），仅在上一页返回 hasMore 时传入 nextOffset。' },
         },
       },
       output: { schema: {}, render: (_args, result) => [{ type: 'text', text: renderBoundedSearchResult(result,runtimeConfig.activeTokenBudgetEnabled) }] },
@@ -78,13 +94,23 @@ export function createActiveTool({ adoption,
         if (!query) return status('invalid_query');
         const source = typeof args.source === 'string' ? args.source.trim().replace(/\\/gu, '/') : '';
         const section = typeof args.section === 'string' ? args.section.trim().replace(/^§+\s*/u, '') : '';
-        if ([['source', source], ['section', section]].some(([key, value]) => (
-          Object.hasOwn(args, key) && (!value || value.length > ACTIVE_FILTER_CHARS || value.includes('\0'))
+        const actor = typeof args.actor === 'string' ? args.actor.trim() : '';
+        if ([
+          ['source', source, ACTIVE_FILTER_CHARS],
+          ['section', section, ACTIVE_FILTER_CHARS],
+          ['actor', actor, ACTIVE_ACTOR_CHARS],
+        ].some(([key, value, maxLen]) => (
+          Object.hasOwn(args, key) && (!value || value.length > maxLen || value.includes('\0'))
         ))) return status('invalid_query');
-        const directed = Boolean(source || section);
+        if (Object.hasOwn(args, 'offset') && (!Number.isInteger(args.offset) || args.offset < 0 || args.offset > 24)) {
+          return status('invalid_query');
+        }
+        const offset = Object.hasOwn(args, 'offset') ? args.offset : 0;
+        const hasFilter = Boolean(source || section || actor);
+        const directed = Boolean(hasFilter || offset > 0);
         const explicitAnchors = recallAnchors(query);
         const queryPlan = withSpecificTerms(query, explicitAnchors, true, config?.aliasesPath);
-        const requestIsPrivate = () => [rawQuery, query, queryPlan.query, source, section].some(matchesPrivateKeyword);
+        const requestIsPrivate = () => [rawQuery, query, queryPlan.query, source, section, actor].some(matchesPrivateKeyword);
 
         const session = exec?.agent?.session ?? exec?.session;
         const rawSid = session?.id;
@@ -200,7 +226,7 @@ export function createActiveTool({ adoption,
         const revision = counters.privacyRevision;
         const cacheKey = JSON.stringify([sessionId, runtimeConfig.retrieval_profile, false, revision, runtimeConfig.shadow, exposure.noTrace, allowPrivate, exposure.shielded,
           exposure.workLocked, exposure.suppressWork, exposure.moodRuntime?.mode,
-          exposure.recallCacheKey, exposure.authVersion, forgetEpoch, fp, key, source, section]);
+          exposure.recallCacheKey, exposure.authVersion, forgetEpoch, fp, key, source, section, actor, offset]);
         // Cache candidates only. Re-run permission, evidence and deduplication checks on every hit.
         const cached = attempt.results.get(cacheKey);
         if (!cached && attempt.remaining <= 0) return status('limit_reached');
@@ -229,6 +255,7 @@ export function createActiveTool({ adoption,
             ...(exposure.moodRuntime ? { mood_runtime: exposure.moodRuntime } : {}),
             ...(isLifeSession ? { turn_zone: 'daily' } : (exposure.workLocked ? { turn_zone: 'work' } : {})),
             ...(source ? { source_filter: source } : {}), ...(section ? { section_filter: section } : {}),
+            ...(actor ? { actor_filter: actor } : {}), ...(offset > 0 ? { offset } : {}),
             context_anchors: queryPlan.anchors, query_terms: evidenceTerms(queryPlan.query),
             contextual_terms: queryPlan.contextualTerms,
             current_terms: evidenceTerms(query), deadline_ts: (Date.now() + ACTIVE_TIMEOUT_MS - 40) / 1000,
@@ -271,11 +298,19 @@ export function createActiveTool({ adoption,
         ])];
         const sectionNumber = /^[0-9]+(?:\.[0-9]+)*$/u.test(section)
           ? new RegExp(`(?<![0-9.])${section.replace(/\./gu, '\\.')}(?![0-9A-Za-z]|\\.[0-9])`, 'u') : null;
+        const actorKey = actor ? normalizeEvidence(actor) : '';
+        const actorMatcher = actorKey
+          ? new RegExp(
+            `${/^[a-z0-9_]/u.test(actorKey) ? '(?<![a-z0-9_])' : ''}${actorKey.replace(/[.*+?^$()|[\]\\]/gu, '\\$&')}${/[a-z0-9_]$/u.test(actorKey) ? '(?![a-z0-9_])' : ''}`,
+            'u',
+          ) : null;
         const inScope = (item) => {
-          if (directed) {
+          if (hasFilter) {
             const heading = String(item.heading_full || '');
             return (!source || String(item.source || '').replace(/\\/gu, '/').toLowerCase().includes(source.toLowerCase()))
-              && (!section || (sectionNumber ? sectionNumber.test(heading) : heading.toLowerCase().includes(section.toLowerCase())));
+              && (!section || (sectionNumber ? sectionNumber.test(heading) : heading.toLowerCase().includes(section.toLowerCase())))
+              && (!actorMatcher || actorNameMatches(item.speaker, actor)
+                || actorMatcher.test(normalizeEvidence(item.text || '')));
           }
           return !focusNames.length || item.routes?.includes('linked_section')
             || focusNames.some(evidenceMatcher(`${item.source || ''}\n${item.heading_full || item.subject || item.heading || ''}\n${item.text}`));
@@ -327,7 +362,7 @@ export function createActiveTool({ adoption,
               text = text.split(/\r?\n|(?<=[。！？])|(?<=[.!?])\s+/u)
                 .filter((line) => line.trim() && ![...seen].some((shown) => shown.includes(comparable(line))))
                 .join('\n');
-              if (!text.trim() || (!directed
+              if (!text.trim() || (!hasFilter
                   && !terms.some(evidenceMatcher(text)) && !answersRequestedDetail(text, query))) return [];
             }
             if (!retainedBody(item,text,windowOptions)) return [];
@@ -350,9 +385,22 @@ export function createActiveTool({ adoption,
               seen.add(body);
               return true;
             }) : undefined;
-        const reply = {
-          status: items.length || coldMatches?.length ? 'found' : result?.recall_state === 'deadline' ? 'timeout'
-            : result?.recall_state === 'busy' ? 'unavailable' : 'no_match',
+        const rawWorkerItems = Array.isArray(result?.items) ? result.items : [];
+        const workerIndexById = new Map();
+        for (let i = 0; i < rawWorkerItems.length; i += 1) {
+          const id = rawWorkerItems[i]?.id;
+          if (id != null && !workerIndexById.has(id)) workerIndexById.set(id, i);
+        }
+        let eligibleMaxIdx = -1;
+        for (const item of items) {
+          const idx = workerIndexById.get(item.id);
+          if (idx !== undefined && idx > eligibleMaxIdx) eligibleMaxIdx = idx;
+        }
+        const replyStatus = items.length || coldMatches?.length ? 'found'
+          : result?.recall_state === 'deadline' ? 'timeout'
+            : result?.recall_state === 'busy' ? 'unavailable' : 'no_match';
+        const baseReply = {
+          status: replyStatus,
           requestId:params.requestId,
           evidence: items.map(item => {
             const { id, source, heading_full, heading, text, retrieval_rank, tier, excerpt } = item;
@@ -360,11 +408,14 @@ export function createActiveTool({ adoption,
               rank: retrieval_rank, tier, excerpt: Boolean(excerpt) };
           }),
           ...(coldMatches ? { coldMatches } : {}),
+          ...(offset > 0 ? { offset } : {}),
+          ...(replyStatus === 'no_match' && hasFilter ? { hint: { retry: 'drop_filter' } } : {}),
         };
         // Keep non-sensitive attribution and structural metadata available to the
         // trimmer without including private classification fields in the tool response.
-        const {rendered, value:pruned, survivingIds, archiveIds} = boundedSearch(reply,runtimeConfig.activeTokenBudgetEnabled,
-          {...windowOptions, originals: new Map(items.map(item => [item.id, {
+        const boundOpts = {
+          ...windowOptions,
+          originals: new Map(items.map(item => [item.id, {
             id: item.id,
             kind: item.kind,
             subject: item.subject,
@@ -375,7 +426,41 @@ export function createActiveTool({ adoption,
             observed_at: item.observed_at ?? null,
             speaker: item.speaker ?? null,
             provenance: item.provenance ?? null,
-          }]))});
+          }])),
+        };
+        const computePagination = (ids) => {
+          if (!ids.length) return {};
+          let maxSurvivingIdx = -1;
+          for (const id of ids) {
+            const idx = workerIndexById.get(id);
+            if (idx !== undefined && idx > maxSurvivingIdx) maxSurvivingIdx = idx;
+          }
+          const truncated = maxSurvivingIdx >= 0 && maxSurvivingIdx < eligibleMaxIdx;
+          if (!truncated && result?.has_more !== true) return {};
+          const workerNext = Number.isInteger(result?.next_offset) && result.next_offset > offset
+            ? result.next_offset
+            : offset + rawWorkerItems.length;
+          const nextPos = truncated ? offset + maxSurvivingIdx + 1 : workerNext;
+          return nextPos <= 24 ? { hasMore: true, nextOffset: nextPos } : {};
+        };
+        const initialPage = replyStatus === 'found' && items.length && result?.has_more === true
+          ? {
+            hasMore: true,
+            ...(Number.isInteger(result.next_offset) && result.next_offset >= 0 && result.next_offset <= 24
+              ? { nextOffset: result.next_offset } : {}),
+          }
+          : {};
+        let bound = boundedSearch({ ...baseReply, ...initialPage }, runtimeConfig.activeTokenBudgetEnabled, boundOpts);
+        let appliedPage = initialPage;
+        for (let pass = 0; pass < 2; pass += 1) {
+          const nextPage = computePagination(bound.survivingIds);
+          if (nextPage.hasMore === appliedPage.hasMore && nextPage.nextOffset === appliedPage.nextOffset) break;
+          const nextBound = boundedSearch({ ...baseReply, ...nextPage }, runtimeConfig.activeTokenBudgetEnabled, boundOpts);
+          if (bound.survivingIds.length > 0 && nextBound.survivingIds.length === 0) break;
+          appliedPage = nextPage;
+          bound = nextBound;
+        }
+        const { rendered, value: pruned, survivingIds, archiveIds } = bound;
         const hot = survivingIds.flatMap((id,i)=>{
           const item = items.find(it=>it.id!=null && it.id===id);
           return item ? [{...item,...pruned.evidence[i]}] : [];
