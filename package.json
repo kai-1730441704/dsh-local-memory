@@ -1,6 +1,6 @@
 {
   "name": "dsh-local-memory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local-first governed long-term memory & context-continuity plugin suite for DeepSeek Harness (DSH): dual-0.6B local embedding/reranking, C1 retrieval, evidence-grounded compaction continuity, KV-cache-aware tool pruning, permanent erasure, and hot-layer diff governance.",
   "type": "module",
   "license": "MIT",
@@ -13,6 +13,8 @@
     "test:e2e": "node --test tests/e2e/*.test.mjs",
     "test:py": "python -m pytest tests/py",
     "audit:privacy": "node scripts/audit-privacy.mjs",
+    "doctor": "python scripts/doctor.py",
+    "backup": "python scripts/backup-restore.py",
     "bench": "python benchmarks/run_benchmarks.py --fts-only --output benchmarks/results.fts.json",
     "bench:write": "python benchmarks/run_write_pipeline.py --fts-only --output benchmarks/write_pipeline_results.fts.json"
   },

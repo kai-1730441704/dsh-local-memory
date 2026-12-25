@@ -12,7 +12,7 @@ import {
   previousAssistantReply, qqProjection, resolveSessionId, sanitizeQueryText, stripQqPlaceholders, validatedSessionId,
 } from './message.js';
 import { buildAuthorizedRecallPlan } from './recall-plan.js';
-import { executeReadOnlyRetrieval } from './recall-fetch.js';
+import { executeReadOnlyRetrieval, recallTraceIds, retrievalTraceFields } from './recall-fetch.js';
 import { commitPostAuthAdoption } from './recall-commit.js';
 
 export function registerPreStep({ adoption,
@@ -28,6 +28,8 @@ export function registerPreStep({ adoption,
   };
   // Also cover hosts that send independent payloads with only a session ID.
   const inFlight = new Map();
+  // Active searches share this plugin's trace counters, including on hosts without a pre-step turn.
+  counters.retrievalTraceFields = (params, result) => retrievalTraceFields(params, result, runtimeState);
 
   function authorized(plan, postExposure, result) {
     const { exposure, startForgetEpoch, worker, session, sessionId, turnRequest, sameTurn } = plan;
@@ -169,7 +171,8 @@ export function registerPreStep({ adoption,
     const revision = counters.privacyRevision;
     observedWorker?.observeTurn?.();
     const pushTrace = (entry, suppress = false) => trace(entry, {
-      noTrace: suppress || runtimeConfig.noTraceMode || revision !== counters.privacyRevision,
+      noTrace: Boolean(typeof suppress === 'object' ? suppress?.noTrace : suppress)
+        || runtimeConfig.noTraceMode || revision !== counters.privacyRevision,
     });
     const event = { ...payload, decision };
 
@@ -199,10 +202,11 @@ export function registerPreStep({ adoption,
 
     const skip = (gate, query = '[MASKED]') => {
       pushTrace({
+        ...(observable && gate !== 'private_keyword' && recallTraceIds({ turnId: turnHumanId })),
         channel, query, gate, injected: 0,
         elapsedMs: Number((performance.now() - t0).toFixed(2)),
         fallback: false, items: [],
-      });
+      }, gate === 'private_keyword');
       return decision;
     };
     if (runtimeConfig.paused) {
@@ -305,5 +309,5 @@ export function registerPreStep({ adoption,
     } finally {
       if (inFlight.get(sessionId) === turnRequest) inFlight.delete(sessionId);
     }
-  });
+  }, { global: true });
 }

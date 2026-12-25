@@ -50,7 +50,7 @@ function reducePrivacy(state: Privacy, action: PrivacyAction): Privacy {
   return { generation, phase, overview, error: error || (generation === state.generation ? state.error : '') };
 }
 
-const stream = (event: string) => createSseHub<RecordData>('/dsh-mem/events', { event });
+const stream = (event: string) => createSseHub<RecordData>('dsh-mem/events', { event });
 const privacyEvents = stream('mood');
 const memoryEvents = stream('memory');
 
@@ -58,8 +58,30 @@ interface Refresh {
   governance?(): Promise<void>;
 }
 
+export function forgetNotice(receipt: RecordData) {
+  const { removed, tombstones, mirrors, forgetEpoch } = receipt ?? {};
+  const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  const isPlainObject = (v: unknown): v is Record<string, unknown> => Boolean(v)
+    && Object.prototype.toString.call(v) === '[object Object]';
+  let removedTotal: number | null = null;
+  if (isCount(removed)) {
+    removedTotal = removed;
+  } else if (isPlainObject(removed)) {
+    const values = Object.values(removed);
+    if (values.length === 0) {
+      removedTotal = 0;
+    } else if (!values.some((v) => typeof v === 'number' && !isCount(v))) {
+      const counts = values.filter(isCount);
+      if (counts.length) removedTotal = counts.reduce((a, b) => a + b, 0);
+    }
+  }
+  if (![removedTotal, tombstones, mirrors, forgetEpoch].every(isCount)) return '';
+  return `已永久遗忘（已清理 ${removedTotal} 项记录、写入 ${tombstones} 条墓碑、同步 ${mirrors} 处镜像，Epoch #${forgetEpoch}；外部聊天日志与离线备份不在清除范围）`;
+}
+
 export function usePanelSession(connection: Connection, sessionId: string) {
   const [privacy, dispatch] = useReducer(reducePrivacy, initial);
+  const [lastForget, setLastForget] = useState<{ epoch: number; notice: string }>();
   const requestGenRef = useRef(0);
   const overviewSeq = useRef(0);
   const phaseRef = useRef(initial.phase);
@@ -115,6 +137,11 @@ export function usePanelSession(connection: Connection, sessionId: string) {
       ...payload,
       privateMode: protectedView || payload.privateMode === true,
     });
+    // Forget SSE can remount the tab before the RPC returns. Only retain anonymous counts.
+    if (endpoint === 'forget' && alive.current && !protectedView && !shieldedReply(result)) {
+      const notice = forgetNotice(result);
+      if (notice) setLastForget({ epoch: result.forgetEpoch, notice });
+    }
     if (!current()) throw new Error('会话已切换');
     if (!protectedView && (result?.shielded || result?.workLocked ||
         (result?.redacted && result.supported !== false))) {
@@ -173,6 +200,7 @@ export function usePanelSession(connection: Connection, sessionId: string) {
 
   return {
     overview,
+    forgetStatus: !protectedView && lastForget && lastForget.epoch === overview?.forgetEpoch ? lastForget.notice : '',
     generation,
     callApi,
     protectedView,

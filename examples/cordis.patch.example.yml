@@ -1,26 +1,41 @@
-# Example DeepSeek Harness (DSH) cordis.patch.yml snippet
-# Note: Use absolute paths for dbPath, hotDir, workerScript, modelAssetRoot, and dataDir.
+# DeepSeek Harness (DSH) cordis.patch.yml 示例配置
+# 重要提示：
+# 1. dbPath、hotDir、workerScript、modelAssetRoot、dataDir 均请填写绝对路径（不要使用 `~`）。
+# 2. Windows 路径建议使用正斜杠 `/` 或双反斜杠 `\\`，例如 `D:/dsh-memory/mem_v2.sqlite`。
+# 3. 本示例默认以零显卡纯 CPU FTS5（L3）模式启动（prewarmModels: false）。
+#    启用双 0.6B 神经检索（L0 模式）时，请同时：
+#      - 取消注释下方两处 `retrieval_profile: c1_live`（memory-panel 与 auto-recall）；
+#      - 配置 `modelAssetRoot` 并将 `prewarmModels` 改为 `true`。
 
 - insert:
     - id: memory-panel
       name: dsh-memory-panel
       config:
         sandbox: true
-        # retrieval_profile: c1_live  # Enable dual-0.6B + C1 retrieval (default: v2_safe)
-        # Optional overrides (defaults resolve relative to checkout / ~/.dsh/memory via os.homedir()):
-        # pythonBin: python3
+        # 【启用双 0.6B L0 模式时取消注释下一行】（默认：v2_safe）
+        # retrieval_profile: c1_live
+
+        # Python 解释器覆盖（留空时自动探测：Windows 优先 LocalAppData 下 Python 3.13/3.12/3.11 再回退 `python`；
+        # Linux / macOS 默认 `python3`；若使用 venv / Conda 请填绝对路径）：
+        # pythonBin: python          # Windows 示例（或 D:/Python313/python.exe）
+        # pythonBin: python3         # Linux / macOS 示例
+
+        # 可选路径覆盖（留空时默认回退到仓库内 worker 与 ~/.dsh/memory）：
         # workerScript: /abs/path/to/dsh-local-memory/runtime/sandbox_v2/worker_v2.py
         # dbPath: /abs/path/to/dsh-memory/mem_v2.sqlite
         # hotDir: /abs/path/to/dsh-memory/runtime
+
+        # 双 0.6B 模型根目录（参见 docs/MODELS.md；纯 CPU L3 模式下保持注释并保留 prewarmModels: false）：
         # modelAssetRoot: /abs/path/to/dsh-memory/models
-        # prewarmModels: true   # Set false for pure FTS5 zero-GPU mode
+        prewarmModels: false         # 纯 CPU FTS5 (L3) 设为 false；启用双 0.6B (L0) 时改为 true
 
     - id: auto-recall
       name: dsh-auto-recall
       config:
         enabled: true
         shadow: false
-        # retrieval_profile: c1_live  # Enable dual-0.6B + C1 retrieval (default: v2_safe)
+        # 【启用双 0.6B L0 模式时请与 memory-panel 同步取消注释下一行】（默认：v2_safe）
+        # retrieval_profile: c1_live
         contextualRecall: true
         recallIntentGate: true
         focusedRecall: true
@@ -34,8 +49,14 @@
       name: dsh-continuity
       config:
         mode: conservative
-        dataDir: /abs/path/to/dsh-memory/continuity  # Required absolute path whenever mode != disabled
+        # 只要 mode != disabled，必须提供绝对路径的独立连续性数据目录
+        dataDir: /abs/path/to/dsh-memory/continuity
         # ownerTimeZone: Asia/Shanghai
         idleToolPruneEnabled: true
         compactAlertEnabled: true
         metricsEnabled: true
+        # DSH 0.4.0 严格隐私切片提示：
+        # 若宿主机启用了内置压缩插件 `dsh-compaction-basic` 且你的场景依赖严格隐私切片与手帐 Loom：
+        # 1) 请保持默认压缩指令不被自定义提示词改写（否则 dsh-continuity 会记录 `instruction_mismatch` 并安全回退原生摘要，
+        #    但仍会对私密区间执行 fail-closed 裁剪/中性占位保护）；
+        # 2) 如需仅由 dsh-continuity 接管压缩手帐与严格隐私切片，建议检查并按需调整 `dsh-compaction-basic` 的自定义模板或负载顺序。

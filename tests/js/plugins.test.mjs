@@ -161,6 +161,163 @@ test('dsh-auto-recall: stream-abort non-reinforcement and active tool registrati
   }
 });
 
+test('recall correlates worker, turn, active search and gated traces without logging protected turns', async (t) => {
+  const { apply } = await importFile(path.join(AUTO_RECALL_DIR, 'index.js'));
+  const writes = [];
+  t.mock.method(fs.promises, 'mkdir', async () => {});
+  t.mock.method(fs.promises, 'stat', async () => ({ size: 0 }));
+  t.mock.method(fs.promises, 'chmod', async () => {});
+  t.mock.method(fs.promises, 'appendFile', async (_file, line) => { writes.push(JSON.parse(line)); });
+  const events = new Map();
+  let tool, autoParams, activeParams;
+  let reply = { level: 'L2', rerank_fallback: 'rerank_timeout', request_id: 'worker-echo' };
+  const ctx = {
+    on(name, handler, options) {
+      if (name === 'agent/pre-step') assert.deepEqual(options, { global: true });
+      events.set(name, handler);
+    },
+    tools: { register(def) { tool = def; } },
+    dshMemoryWorker: {
+      getState: () => 'READY', getForgetEpoch: () => 3, isForgetFrozen: () => false,
+      async recall(params) {
+        autoParams = params;
+        if (params.turnId === 'paused-in-flight') api.updateRuntimeConfig({ paused: true });
+        if (params.turnId === 'hidden-in-flight') api.updateRuntimeConfig({ noTraceMode: true });
+        return { forgetEpoch: 3, items: [], ...reply };
+      },
+      async call(method, params) {
+        assert.equal(method, 'recall.query');
+        activeParams = params;
+        return params.noTraceMode
+          ? { forgetEpoch: 3, items: [], level: 'L0' }
+          : { forgetEpoch: 3, items: [], level: 'L3', embed_fallback: 'embed_timeout' };
+      },
+    },
+  };
+  const api = apply(ctx, { enabled: true, activeRecallEnabled: true, contextualRecall: false });
+  const step = async (id, content = 'Which Rust test runner do I prefer?') => {
+    const messages = [{ role: 'user', source: { kind: 'user' }, id, content }];
+    const session = { id: 'trace-session', deriveMessages: () => messages };
+    await events.get('agent/pre-step')({ messages, session, decision: { messages } });
+    return { session };
+  };
+  const latest = () => api.getRecentTraces()[0];
+  const exec = await step('turn-1');
+  assert.equal(latest().requestId, 'worker-echo');
+  assert.equal(latest().turnId, autoParams.turnId);
+  assert.equal(api.getRuntimeState().lastLevel, 'L2');
+  assert.equal(api.getRuntimeState().lastFallback, 'rerank_timeout');
+  await tool.execute({ query: 'Rust test runner' }, exec);
+  const active = latest();
+  assert.equal(active.gate, 'active_search');
+  assert.equal(active.requestId, activeParams.requestId);
+  assert.notEqual(active.requestId, autoParams.requestId);
+  assert.equal(active.turnId, 'turn-1');
+  assert.equal(active.level, 'L3');
+  assert.equal(active.embedFallback, 'embed_timeout');
+  assert.equal(active.fallback, true);
+  assert.equal(api.getRuntimeState().lastLevel, 'L3');
+  assert.equal(api.getRuntimeState().lastFallback, 'embed_timeout');
+  for (const state of ['aborted', 'stale']) {
+    reply = { recall_state: state };
+    await step(state);
+    assert.equal(latest().gate, state);
+    assert.equal(latest().requestId, autoParams.requestId);
+    assert.equal(latest().turnId, state);
+  }
+  await step('short', 'hi');
+  assert.equal(latest().turnId, 'short');
+  assert.ok(latest().requestId);
+  assert.notEqual(latest().requestId, autoParams.requestId);
+  await new Promise(setImmediate);
+  assert.ok(writes.some(tr => tr.requestId === active.requestId && tr.turnId === active.turnId));
+  const count = writes.length;
+  reply = { level: 'L0' };
+  await step('paused-in-flight');
+  assert.equal(latest().gate, 'paused_post_recall');
+  assert.equal(latest().requestId, autoParams.requestId);
+  assert.equal(latest().turnId, 'paused-in-flight');
+  api.updateRuntimeConfig({ paused: false });
+  await step('hidden-in-flight');
+  assert.equal(latest().requestId, undefined);
+  assert.equal(latest().turnId, undefined);
+  const hidden = await step('hidden');
+  await tool.execute({ query: 'Rust test runner' }, hidden);
+  assert.equal(activeParams.noTraceMode, true);
+  api.updateRuntimeConfig({ noTraceMode: false, privateMode: true });
+  await step('private-turn');
+  await new Promise(setImmediate);
+  assert.equal(writes.length, count);
+  assert.equal(api.getRuntimeState().lastLevel, 'L3');
+  assert.ok(api.getRecentTraces().every(tr => !['hidden', 'private-turn'].includes(tr.turnId)));
+});
+
+test('panel overview distinguishes retrieval degradation from worker unavailability', async () => {
+  const { createRecallConfig } = await importFile(path.join(PANEL_DIR, 'lib', 'recall-config.js'));
+  const { createRpcActions } = await importFile(path.join(PANEL_DIR, 'lib', 'rpc-actions.js'));
+  const retrieval = { level: 'L2', degraded: true, reason: 'rerank_timeout' };
+  const worker = {
+    getState: () => 'READY', getDegradedReason: () => null, getNextRetryAt: () => null,
+    call: async () => ({ state: 'READY', retrieval_health: retrieval }),
+  };
+  const config = createRecallConfig({ ctx: {}, config: {}, worker, hotDir: PANEL_DIR });
+  const dispatch = createRpcActions({ worker, ...config });
+  const overview = await dispatch('overview', {});
+  assert.equal(overview.degraded, false);
+  assert.deepEqual(overview.retrievalHealth, retrieval);
+  worker.call = async () => ({ state: 'READY' });
+  assert.equal((await dispatch('overview', {})).retrievalHealth, null);
+  worker.call = async () => { throw new Error('offline'); };
+  assert.deepEqual((await dispatch('overview', {})).retrievalHealth, { level: 'L3', degraded: true, reason: 'offline' });
+});
+
+test('panel forget HTTP response projects strictly anonymous counts while governance keeps full sessionIds', async () => {
+  const { createRpcActions } = await importFile(path.join(PANEL_DIR, 'lib', 'rpc-actions.js'));
+  const rawWorkerReceipt = {
+    ok: true,
+    permanent: true,
+    forgetEpoch: 5,
+    epoch: 9,
+    index_generation: 'gen-abc',
+    removed: { memories: 1, chunks: 2 },
+    tombstones: 7,
+    mirrors: 4,
+    memoryIds: ['42'],
+    loopKeys: ['loop-1'],
+    sessionIds: ['sess-private-1'],
+    cache_sessions: ['sess-private-1'],
+    scope: 'Local memories and mirrors.',
+  };
+  let governanceSaw = null;
+  const dispatch = createRpcActions({
+    sandbox: true,
+    worker: { call: async () => rawWorkerReceipt },
+    getPanelExposure: () => ({}),
+    governance: {
+      async erase(send) {
+        governanceSaw = await send();
+        return governanceSaw;
+      },
+    },
+    state: { forgetEpoch: 4, forgetRevision: 1 },
+  });
+  const httpRes = await dispatch('forget', {}, null, false, { target_type: 'memory', target_key: '42' });
+  assert.deepEqual(governanceSaw.sessionIds, ['sess-private-1']);
+  assert.deepEqual(httpRes, {
+    ok: true,
+    permanent: true,
+    forgetEpoch: 5,
+    epoch: 9,
+    index_generation: 'gen-abc',
+    removed: { memories: 1, chunks: 2 },
+    tombstones: 7,
+    mirrors: 4,
+  });
+  for (const forbidden of ['memoryIds', 'loopKeys', 'sessionIds', 'cache_sessions', 'scope']) {
+    assert.equal(Object.hasOwn(httpRes, forbidden), false, `HTTP forget receipt must omit ${forbidden}`);
+  }
+});
+
 test('dsh-memory-panel: clean 6 routes, default worker path, and VM-verified client.js bundle', async () => {
   const { resolveWorkerScript, resolveDbPath, resolveHotDir, isSandbox } = await importFile(
     path.join(PANEL_DIR, 'lib', 'environment.js'),
@@ -188,8 +345,11 @@ test('dsh-memory-panel: clean 6 routes, default worker path, and VM-verified cli
 
   const bundlePath = path.join(PANEL_DIR, 'client.js');
   const code = fs.readFileSync(bundlePath, 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(path.join(PANEL_DIR, 'package.json'), 'utf8'));
+  assert.equal(Object.hasOwn(manifest.dsh.client, 'immediately'), false);
+  assert.ok(code.includes('createSseHub("dsh-mem/events",'));
   assert.ok(code.length > 50_000);
-  assert.match(code, /dsh-mem-panel-v1-[0-9a-f]{8}/);
+  assert.ok(code.includes('const CSS_VERSION = "dsh-mem-panel-v1-6b2c90d3"'));
 
   let registeredModule = null;
   const slots = [];
@@ -208,13 +368,22 @@ test('dsh-memory-panel: clean 6 routes, default worker path, and VM-verified cli
   sandbox.globalThis = sandbox;
   vm.runInNewContext(code, sandbox, { filename: 'client.js' });
   assert.ok(registeredModule && registeredModule.id === 'dsh-memory-panel');
+  const components = new Map();
+  let memories;
+  const notices = [];
   const fakeReact = {
-    createElement: (...args) => ({ args }),
+    createElement: (...args) => {
+      if (typeof args[0] === 'function') components.set(args[0].name, args[0]);
+      if (args[0]?.name === 'MemoriesTab') memories = args[1].features.memories;
+      return { args };
+    },
     createContext: (v) => ({ Provider: () => null, Consumer: () => null, _currentValue: v }),
     useContext: () => ({}),
     forwardRef: (fn) => fn,
     memo: (fn) => fn,
-    useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+    useState: (v) => [typeof v === 'function' ? v() : v, value => {
+      if (typeof value === 'string') notices.push(value);
+    }],
     useReducer: (_r, v) => [v, () => {}],
     useEffect() {},
     useLayoutEffect() {},
@@ -227,13 +396,20 @@ test('dsh-memory-panel: clean 6 routes, default worker path, and VM-verified cli
   };
   const fakeJsx = { jsx: fakeReact.createElement, jsxs: fakeReact.createElement, Fragment: fakeReact.Fragment };
   const moduleObj = { exports: {} };
-  registeredModule.factory((id) => {
+  const mockRequire = (id) => {
     if (id === 'react') return fakeReact;
     if (id === 'react/jsx-runtime') return fakeJsx;
     throw new Error(`Unexpected external require: ${id}`);
-  }, moduleObj.exports, moduleObj);
-  const plugin = moduleObj.exports.default || moduleObj.exports;
+  };
+  const legacy = moduleObj.exports;
+  assert.equal(registeredModule.factory(mockRequire, legacy, moduleObj), moduleObj.exports);
+  assert.equal(legacy.default, moduleObj.exports.default);
+  const returned = registeredModule.factory(mockRequire);
+  const plugin = returned.default || returned;
   assert.equal(typeof plugin.apply, 'function');
+  sandbox.window.__ModuleLoader__.require = mockRequire;
+  vm.runInNewContext(code, sandbox);
+  assert.equal(typeof registeredModule.default.apply, 'function');
   const locales = [];
   plugin.apply({
     connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
@@ -251,6 +427,99 @@ test('dsh-memory-panel: clean 6 routes, default worker path, and VM-verified cli
   assert.ok(slots.some((s) => s.meta?.name === 'sidebar.panellist' && s.meta?.id === 'memory'));
   assert.ok(slots.some((s) => s.meta?.name === 'main' && s.meta?.key === 'memory'));
   assert.ok(locales.some((l) => l.ns === 'memory.panel'));
+
+  // Walk the registered main slot with the same fake React host, without mounting effects.
+  const render = ({ args: [component, props] }) => component(props);
+  const root = render(slots.find(s => s.meta.name === 'main').render());
+  const panel = render(root);
+  const item = { id: 9, target_key: 'private-key-data', text: 'private-body' };
+  let receipt = { removed: { rows: 2, edges: 3, note: item.text }, mirrors: 4, tombstones: 0, forgetEpoch: 7,
+    cache_sessions: ['private-session'], scope: 'private-scope' };
+  render({ args: [panel.args[0], { ...panel.args[1], tab: 'memories', privacyKnown: true, protectedView: false,
+    callApi: async (action, payload) => {
+      assert.equal(action, 'forget');
+      assert.equal(payload.target_key, item.target_key);
+      return receipt;
+    } }] });
+  await memories.executeForget(item);
+  assert.match(notices.at(-1), /已清理 5 项记录、写入 0 条墓碑、同步 4 处镜像，Epoch #7；外部聊天日志与离线备份不在清除范围/);
+  receipt = { ...receipt, removed: {} };
+  await memories.executeForget(item);
+  assert.match(notices.at(-1), /已清理 0 项记录、写入 0 条墓碑、同步 4 处镜像，Epoch #7；外部聊天日志与离线备份不在清除范围/);
+  receipt = { ...receipt, removed: 0 };
+  await memories.executeForget(item);
+  assert.match(notices.at(-1), /已清理 0 项/);
+  for (const badRemoved of [[], [1], -1, NaN, Infinity, { rows: -1 }, { note: 'dirty' }]) {
+    receipt = { ...receipt, removed: badRemoved };
+    await memories.executeForget(item);
+    assert.equal(notices.at(-1), '已永久遗忘');
+  }
+  receipt = { ...receipt, removed: 0, mirrors: item.text };
+  await memories.executeForget(item);
+  assert.equal(notices.at(-1), '已永久遗忘');
+  for (const subject of ['Rust', 'Bearer secret123456', '银行卡密码 654321']) {
+    await memories.executeForget({ ...item, subject });
+    assert.equal(notices.at(-1), '已永久遗忘');
+  }
+  assert.doesNotMatch(JSON.stringify(notices), /private-|Bearer|银行卡密码|654321|Rust/);
+  // The forget broadcast invalidates the generation before the RPC can resolve.
+  const hooks = { ...fakeReact };
+  let lastForget;
+  fakeReact.useState = () => [lastForget, value => { lastForget = value; }];
+  fakeReact.useReducer = () => [{ phase: 'public', generation: 0, overview: { forgetEpoch: 7 } }, () => {}];
+  fakeReact.useLayoutEffect = effect => effect();
+  const pending = Promise.withResolvers();
+  const connection = { rpc: { call: async (_, endpoint) => endpoint === 'forget' ? pending.promise : { shielded: false } } };
+  const session = () => render({ args: [root.args[0], { ...root.args[1], connection }] }).args[1];
+  const before = session();
+  const request = before.callApi('forget');
+  before.requestGenRef.current++;
+  pending.resolve({ ...receipt, mirrors: 4 });
+  await assert.rejects(request, /会话已切换/);
+  assert.match(session().forgetStatus, /Epoch #7/);
+  assert.doesNotMatch(JSON.stringify(lastForget), /private-/);
+  fakeReact.useReducer = () => [{ phase: 'private', generation: 0, overview: { forgetEpoch: 7 } }, () => {}];
+  assert.equal(session().forgetStatus, '');
+  Object.assign(fakeReact, hooks);
+  render({ args: [panel.args[0], { ...panel.args[1], tab: 'inject', privacyKnown: true }] });
+  const features = { session: {}, memories: {}, injection: { proposals: [], tracesData: { traces: [] } } };
+  const toolbar = overview => {
+    features.session.overview = { state: 'READY', autoRecall: { state: { lastLatencyMs: 31 } }, ...overview };
+    return JSON.stringify(components.get('Toolbar')({ features }));
+  };
+  const degraded = toolbar({ retrievalHealth: { level: 'L2', degraded: true, reason: 'rerank_timeout' } });
+  assert.match(degraded, /● 降级 L2 31ms/);
+  assert.match(degraded, /检索已降级至 L2：重排超时/);
+  assert.match(degraded, /mem-degraded-bar/);
+  for (const [code, label] of [
+    ['index_missing_tables', '检索索引表缺失'],
+    ['model_sig_mismatch', '嵌入模型版本变更（需重建向量）'],
+    ['dirty_fts', '词法索引待同步'],
+    ['index_not_ready', '词法索引未就绪'],
+    ['vectors_not_ready', '向量索引未就绪'],
+  ]) {
+    const l0Issue = toolbar({ retrievalHealth: { level: 'L0', degraded: true, reason: code } });
+    assert.match(l0Issue, /● 索引异常 \(L0\) 31ms/);
+    assert.doesNotMatch(l0Issue, /降级 L0/);
+    assert.match(l0Issue, new RegExp(`检索索引异常（L0）：${label.replace(/[()（）]/g, '\\$&')}`));
+    const l2Issue = toolbar({ retrievalHealth: { level: 'L2', degraded: true, reason: code } });
+    assert.match(l2Issue, /● 降级 L2 31ms/);
+    assert.match(l2Issue, new RegExp(`检索已降级至 L2：${label.replace(/[()（）]/g, '\\$&')}`));
+  }
+  const cpu = toolbar({ retrieval_health: { level: 'L3', degraded: false } });
+  assert.match(cpu, /● 就绪 \(L3\) 31ms/);
+  assert.doesNotMatch(cpu, /mem-degraded-bar/);
+  features.injection.tracesData.traces.push({
+    id: 'tr1', level: 'L2', requestId: '12345678private-tail', embedFallback: 'embed_timeout',
+    rerankFallback: 'rerank_timeout', rejectedReasons: { weak: 2 },
+  });
+  const inject = () => JSON.stringify(components.get('InjectTab')({ features }));
+  assert.match(inject(), /L2/);
+  assert.match(inject(), /--mem-warn/);
+  assert.doesNotMatch(inject(), /12345678|embed_timeout|rerank_timeout|weak:2/);
+  features.session.debug = true;
+  assert.match(inject(), /req:12345678.*embed_timeout.*rerank_timeout.*weak:2/);
+  assert.doesNotMatch(inject(), /private-tail/);
 });
 
 test('dsh-auto-recall: protectedIds stays open without optional continuity/bridge plugins and fails closed if bridge requires continuity', async () => {
@@ -1815,21 +2084,20 @@ test('dsh-auto-recall: Wave 1B active-tool {actor, offset} pagination (#15-JS) a
   assert.equal(expectedActorMax, 48);
   assert.equal(parameters.additionalProperties, false);
   assert.deepEqual(parameters.required, ['query']);
-  assert.deepEqual(parameters.properties.actor, {
-    type: 'string',
-    minLength: 1,
-    maxLength: expectedActorMax,
-    description: parameters.properties.actor.description,
-  });
-  assert.deepEqual(parameters.properties.offset, {
-    type: 'integer',
-    minimum: 0,
-    maximum: 24,
-    description: parameters.properties.offset.description,
-  });
+  assert.equal(schemaHarness.tool.host, 'independent');
+  for (const [field, limit] of Object.entries({ query: limits.ACTIVE_QUERY_CHARS, source: limits.ACTIVE_FILTER_CHARS,
+    section: limits.ACTIVE_FILTER_CHARS, actor: expectedActorMax, offset: 24 })) {
+    const schema = parameters.properties[field];
+    assert.deepEqual(Object.keys(schema).sort(), ['description', 'type']);
+    assert.equal(schema.type, field === 'offset' ? 'integer' : 'string');
+    assert.ok(schema.description.includes(`${field === 'offset' ? 0 : 1}-${limit}`));
+  }
 
   // 2. Invalid actor (incl. 49-char > 48 cap) / offset rejection -> status: 'invalid_query' (0 RPC calls).
   const invalidCases = [
+    { query: 'a'.repeat(limits.ACTIVE_QUERY_CHARS + 1) },
+    { query: 'pottery', source: 'a'.repeat(limits.ACTIVE_FILTER_CHARS + 1) },
+    { query: 'pottery', section: 'a'.repeat(limits.ACTIVE_FILTER_CHARS + 1) },
     { query: 'pottery', actor: '' },
     { query: 'pottery', actor: '   ' },
     { query: 'pottery', actor: 42 },

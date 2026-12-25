@@ -7,6 +7,16 @@ import { LockCard } from '../components/PanelCards';
 
 const h = React.createElement;
 
+function traceDetails(tr: RecordData) {
+  const details = [
+    tr.requestId && `req:${String(tr.requestId).slice(0, 8)}`,
+    tr.embedFallback && `embed:${tr.embedFallback}`,
+    tr.rerankFallback && `rerank:${tr.rerankFallback}`,
+    ...Object.entries(tr.rejectedReasons || {}).map(([key, count]) => `${key}:${count}`),
+  ].filter(Boolean);
+  return details.length > 0 && h('div', { className: 'mem-muted', style: { overflowWrap: 'anywhere' } }, details.join(' · '));
+}
+
 export function InjectTab({ features }: { features: Features }) {
   const { protectedView, debug, overview } = features.session;
   const { query, setShowCreate, setCreateForm, executeRetire } = features.memories;
@@ -39,8 +49,13 @@ export function InjectTab({ features }: { features: Features }) {
                 'div',
                 { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
                 h('span', { className: 'mem-badge' }, debug ? tr.channel || 'web' : '对话'),
+                tr.level && h('span', {
+                  className: 'mem-badge',
+                  style: tr.fallback || tr.embedFallback || tr.rerankFallback || ['L2', 'L3'].includes(tr.level)
+                    ? { color: 'var(--mem-warn)' } : undefined,
+                }, tr.level),
                 debug && tr.gate && h('span', { className: 'mem-badge' }, tr.gate),
-                tr.fallback &&
+                tr.fallback && tr.gate !== 'active_search' &&
                   h(
                     'span',
                     { className: 'mem-badge', style: { color: 'var(--mem-warn)' } },
@@ -55,6 +70,7 @@ export function InjectTab({ features }: { features: Features }) {
                 }` : `${formatTime(tr.ts)} · 注入了 ${Number(tr.injected || 0)} 条记忆`,
               ),
             ),
+            debug && traceDetails(tr),
             h(
               'div',
               { style: { overflowWrap: 'anywhere' } },

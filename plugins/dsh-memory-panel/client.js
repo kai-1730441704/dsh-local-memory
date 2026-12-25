@@ -18,8 +18,10 @@
     style.textContent = PANEL_CSS;
     document.head.appendChild(style);
   }
-  function factory(require, exports, module) {
+  function factory(require, exportsArg, moduleArg) {
     ensurePanelStyles();
+    var module = moduleArg || { exports: exportsArg || {} };
+    var exports = exportsArg || module.exports;
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -441,11 +443,31 @@ function reducePrivacy(state, action) {
   const phase = privacyPhase(overview);
   return { generation, phase, overview, error: error || (generation === state.generation ? state.error : "") };
 }
-var stream = (event) => createSseHub("/dsh-mem/events", { event });
+var stream = (event) => createSseHub("dsh-mem/events", { event });
 var privacyEvents = stream("mood");
 var memoryEvents = stream("memory");
+function forgetNotice(receipt) {
+  const { removed, tombstones, mirrors, forgetEpoch } = receipt ?? {};
+  const isCount = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  const isPlainObject = (v) => Boolean(v) && Object.prototype.toString.call(v) === "[object Object]";
+  let removedTotal = null;
+  if (isCount(removed)) {
+    removedTotal = removed;
+  } else if (isPlainObject(removed)) {
+    const values = Object.values(removed);
+    if (values.length === 0) {
+      removedTotal = 0;
+    } else if (!values.some((v) => typeof v === "number" && !isCount(v))) {
+      const counts = values.filter(isCount);
+      if (counts.length) removedTotal = counts.reduce((a, b) => a + b, 0);
+    }
+  }
+  if (![removedTotal, tombstones, mirrors, forgetEpoch].every(isCount)) return "";
+  return `\u5DF2\u6C38\u4E45\u9057\u5FD8\uFF08\u5DF2\u6E05\u7406 ${removedTotal} \u9879\u8BB0\u5F55\u3001\u5199\u5165 ${tombstones} \u6761\u5893\u7891\u3001\u540C\u6B65 ${mirrors} \u5904\u955C\u50CF\uFF0CEpoch #${forgetEpoch}\uFF1B\u5916\u90E8\u804A\u5929\u65E5\u5FD7\u4E0E\u79BB\u7EBF\u5907\u4EFD\u4E0D\u5728\u6E05\u9664\u8303\u56F4\uFF09`;
+}
 function usePanelSession(connection, sessionId) {
   const [privacy, dispatch] = (0, import_react3.useReducer)(reducePrivacy, initial);
+  const [lastForget, setLastForget] = (0, import_react3.useState)();
   const requestGenRef = (0, import_react3.useRef)(0);
   const overviewSeq = (0, import_react3.useRef)(0);
   const phaseRef = (0, import_react3.useRef)(initial.phase);
@@ -496,6 +518,10 @@ function usePanelSession(connection, sessionId) {
       ...payload,
       privateMode: protectedView || payload.privateMode === true
     });
+    if (endpoint === "forget" && alive.current && !protectedView && !shieldedReply(result)) {
+      const notice = forgetNotice(result);
+      if (notice) setLastForget({ epoch: result.forgetEpoch, notice });
+    }
     if (!current()) throw new Error("\u4F1A\u8BDD\u5DF2\u5207\u6362");
     if (!protectedView && (result?.shielded || result?.workLocked || result?.redacted && result.supported !== false)) {
       transition({ session_id: sessionId, shielded: true });
@@ -554,6 +580,7 @@ function usePanelSession(connection, sessionId) {
   }, [loadOverview]);
   return {
     overview,
+    forgetStatus: !protectedView && lastForget && lastForget.epoch === overview?.forgetEpoch ? lastForget.notice : "",
     generation,
     callApi,
     protectedView,
@@ -810,6 +837,22 @@ function SkeletonBlock({ lines = 3, label = "\u6B63\u5728\u786E\u8BA4\u9690\u79C
 var React2 = __toESM(require("react"), 1);
 var import_jsx_runtime2 = require("react/jsx-runtime");
 var h2 = React2.createElement;
+var retrievalReasons = {
+  l3_lockout: "\u5DF2\u9501\u5B9A\u4E3A\u5168\u6587\u68C0\u7D22",
+  gpu_disabled: "GPU \u5DF2\u7981\u7528",
+  embed_timeout: "\u5411\u91CF\u68C0\u7D22\u8D85\u65F6",
+  embed_unavailable: "\u5411\u91CF\u6A21\u578B\u4E0D\u53EF\u7528",
+  rerank_timeout: "\u91CD\u6392\u8D85\u65F6",
+  rerank_unavailable: "\u91CD\u6392\u6A21\u578B\u4E0D\u53EF\u7528",
+  hot_path_l1: "\u91CD\u6392\u8017\u65F6\u8F83\u957F\uFF0C\u5DF2\u7F29\u5C0F\u5019\u9009\u8303\u56F4",
+  hot_path_l2: "\u6682\u65F6\u8DF3\u8FC7\u91CD\u6392",
+  hot_path_l3: "\u5411\u91CF\u6A21\u578B\u5C1A\u672A\u5C31\u7EEA\uFF0C\u6682\u7528\u5168\u6587\u68C0\u7D22",
+  index_missing_tables: "\u68C0\u7D22\u7D22\u5F15\u8868\u7F3A\u5931",
+  model_sig_mismatch: "\u5D4C\u5165\u6A21\u578B\u7248\u672C\u53D8\u66F4\uFF08\u9700\u91CD\u5EFA\u5411\u91CF\uFF09",
+  dirty_fts: "\u8BCD\u6CD5\u7D22\u5F15\u5F85\u540C\u6B65",
+  index_not_ready: "\u8BCD\u6CD5\u7D22\u5F15\u672A\u5C31\u7EEA",
+  vectors_not_ready: "\u5411\u91CF\u7D22\u5F15\u672A\u5C31\u7EEA"
+};
 var sections = [
   ["memories", "\u8BB0\u5FC6\u5E93"],
   ["inject", "\u6CE8\u5165\u4E0E\u70ED\u5C42"],
@@ -854,10 +897,15 @@ function Toolbar({ features, setDebug }) {
     }
   }
   const workerState = overview?.state || "WARMING";
+  const retrievalHealth = overview?.retrievalHealth || overview?.retrieval_health || null;
+  const retrievalDegraded = workerState === "READY" && retrievalHealth?.degraded;
+  const reason = retrievalHealth?.reason || retrievalHealth?.last_fallback || "\u68C0\u7D22\u80FD\u529B\u53D7\u9650";
+  const reasonText = Object.hasOwn(retrievalReasons, reason) ? retrievalReasons[reason] : String(reason);
   const degradedReason = overview?.degradedReason || null;
   const autoState = overview?.autoRecall?.state || {};
   const autoCfg = overview?.autoRecall?.config || {};
   const latency = autoState.lastLatencyMs ? `${Math.round(autoState.lastLatencyMs)}ms` : "0ms";
+  const l0IndexIssue = Boolean(retrievalDegraded && retrievalHealth?.level === "L0");
   let statusLabel = `\u25CF \u5C31\u7EEA ${latency}`;
   let statusColor = "var(--mem-ok)";
   if (workerState === "WARMING") {
@@ -866,6 +914,11 @@ function Toolbar({ features, setDebug }) {
   } else if (workerState === "DEGRADED") {
     statusLabel = "\u25CF \u70ED\u5C42\u964D\u7EA7";
     statusColor = "var(--mem-danger)";
+  } else if (retrievalDegraded) {
+    statusLabel = l0IndexIssue ? `\u25CF \u7D22\u5F15\u5F02\u5E38 (L0) ${latency}` : `\u25CF \u964D\u7EA7 ${retrievalHealth.level} ${latency}`;
+    statusColor = "var(--mem-warn)";
+  } else if (workerState === "READY" && retrievalHealth?.level === "L3") {
+    statusLabel = `\u25CF \u5C31\u7EEA (L3) ${latency}`;
   } else if (autoCfg.enabled === false) {
     statusLabel = "\u25CF \u6CE8\u5165\u5173\u95ED";
     statusColor = "var(--mem-text-muted)";
@@ -890,7 +943,7 @@ function Toolbar({ features, setDebug }) {
         { className: "mem-l0-top" },
         h2(
           "span",
-          { className: "mem-status-pill", role: "status" },
+          { className: "mem-status-pill", role: "status", style: retrievalDegraded ? { color: statusColor } : void 0 },
           h2("span", { className: "mem-dot", style: { background: statusColor } }),
           h2("span", null, statusLabel)
         ),
@@ -953,6 +1006,15 @@ function Toolbar({ features, setDebug }) {
           bytes: hotUsage.memory_bytes,
           limit: hotUsage.memory_limit
         })
+      )
+    ),
+    retrievalDegraded && h2(
+      "div",
+      { className: "mem-degraded-bar", role: "status" },
+      h2(
+        "span",
+        { style: { overflowWrap: "anywhere" } },
+        l0IndexIssue ? `\u68C0\u7D22\u7D22\u5F15\u5F02\u5E38\uFF08L0\uFF09\uFF1A${reasonText}` : `\u68C0\u7D22\u5DF2\u964D\u7EA7\u81F3 ${retrievalHealth.level}\uFF1A${reasonText}`
       )
     ),
     (workerState === "DEGRADED" || Boolean(degradedReason)) && h2(
@@ -1372,7 +1434,7 @@ function useMemories(session, injection) {
     const targetKey = String(item.target_key || item.id || "");
     setForgetBusy(true);
     try {
-      await callApi("forget", {
+      const receipt = await callApi("forget", {
         target_type: item.target_type || item.kind || "memory",
         target_key: targetKey,
         target_revision: item.target_revision || null,
@@ -1386,7 +1448,7 @@ function useMemories(session, injection) {
       setItems((prev) => prev.filter((x) => x.id !== item.id));
       if (selectedId === item.id) setSelectedId(null);
       if (editingId === item.id) setEditingId(null);
-      setStatusNotice(`\u5DF2\u6C38\u4E45\u9057\u5FD8\u300C${item.subject || targetKey}\u300D`);
+      setStatusNotice(forgetNotice(receipt) || "\u5DF2\u6C38\u4E45\u9057\u5FD8");
       await loadOverview();
     } catch (err) {
       if (mountedRef.current) setErrorMsg(messageOf(err));
@@ -1450,7 +1512,7 @@ function useMemories(session, injection) {
     createForm,
     setCreateForm,
     undoBanner,
-    statusNotice,
+    statusNotice: statusNotice || session.forgetStatus,
     setStatusNotice,
     forgetTarget,
     setForgetTarget,
@@ -2207,6 +2269,15 @@ function MemoriesTab({ features, wideLayout }) {
 // plugins/dsh-memory-panel/src-client/tabs/InjectTab.tsx
 var React10 = __toESM(require("react"), 1);
 var h6 = React10.createElement;
+function traceDetails(tr) {
+  const details = [
+    tr.requestId && `req:${String(tr.requestId).slice(0, 8)}`,
+    tr.embedFallback && `embed:${tr.embedFallback}`,
+    tr.rerankFallback && `rerank:${tr.rerankFallback}`,
+    ...Object.entries(tr.rejectedReasons || {}).map(([key, count]) => `${key}:${count}`)
+  ].filter(Boolean);
+  return details.length > 0 && h6("div", { className: "mem-muted", style: { overflowWrap: "anywhere" } }, details.join(" \xB7 "));
+}
 function InjectTab({ features }) {
   const { protectedView, debug, overview } = features.session;
   const { query, setShowCreate, setCreateForm, executeRetire } = features.memories;
@@ -2247,8 +2318,12 @@ function InjectTab({ features }) {
             "div",
             { style: { display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" } },
             h6("span", { className: "mem-badge" }, debug ? tr.channel || "web" : "\u5BF9\u8BDD"),
+            tr.level && h6("span", {
+              className: "mem-badge",
+              style: tr.fallback || tr.embedFallback || tr.rerankFallback || ["L2", "L3"].includes(tr.level) ? { color: "var(--mem-warn)" } : void 0
+            }, tr.level),
             debug && tr.gate && h6("span", { className: "mem-badge" }, tr.gate),
-            tr.fallback && h6(
+            tr.fallback && tr.gate !== "active_search" && h6(
               "span",
               { className: "mem-badge", style: { color: "var(--mem-warn)" } },
               "\u70ED\u5C42\u964D\u7EA7"
@@ -2260,6 +2335,7 @@ function InjectTab({ features }) {
             debug ? `${formatTime(tr.ts)} \xB7 ${tr.elapsedMs}ms \xB7 \u6CE8\u5165 ${tr.injected}${tr.tokens ? ` \xB7 ${tr.tokens} tok` : ""}` : `${formatTime(tr.ts)} \xB7 \u6CE8\u5165\u4E86 ${Number(tr.injected || 0)} \u6761\u8BB0\u5FC6`
           )
         ),
+        debug && traceDetails(tr),
         h6(
           "div",
           { style: { overflowWrap: "anywhere" } },
@@ -2930,9 +3006,10 @@ var entry_default = {
   }
 };
 
-    if (module && module.exports && module.exports !== exports && module.exports.default && !exports.default) {
+    if (module.exports && module.exports !== exports && module.exports.default && !exports.default) {
       exports.default = module.exports.default;
     }
+    return module.exports;
   }
   const loader = globalThis.window?.__ModuleLoader__;
   if (typeof loader?.load === 'function') {

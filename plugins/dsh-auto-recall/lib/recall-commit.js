@@ -3,7 +3,7 @@ import { gradeRecallItems, gradeZoneOnly } from '../evidence.js';
 import { hasStrongHit } from './hot-ranking.js';
 import { CORRECTION_CUE, withoutContested } from './correction.js';
 import { formatBoundedInjection } from './injection-format.js';
-import { recallTiming, traceRecallOutcome } from './recall-fetch.js';
+import { recallTiming, recallTraceIds, traceRecallOutcome } from './recall-fetch.js';
 
 function gradeCandidates(plan, outcome, postExposure, { runtimeConfig, filterAllowedRecallItems }) {
   const { allowPrivate, correcting, turnRequest, queryPlan, cleanedQuery, topK } = plan;
@@ -52,6 +52,8 @@ export function commitPostAuthAdoption(plan, outcome, { t0, end, pushTrace, chan
   const postExposure = resolveMoodExposure(sessionId, { readOnly: true });
   const state = outcome.res?.recall_state;
   if (!authorized(plan, postExposure, outcome.res)) {
+    const protectedTurn = !postExposure || postExposure.unavailable || postExposure.privateMode || postExposure.noTrace
+      || runtimeConfig.privateMode || runtimeConfig.noTraceMode || exposure.privateMode || exposure.noTrace;
     const gate = !runtimeConfig.enabled
       ? 'disabled_post_recall'
       : runtimeConfig.privateMode
@@ -59,6 +61,7 @@ export function commitPostAuthAdoption(plan, outcome, { t0, end, pushTrace, chan
         : runtimeConfig.paused ? 'paused_post_recall' : 'turn_changed';
     pushTrace({
       channel,
+      ...(!protectedTurn && recallTraceIds(params, outcome.res)),
       query: '[MASKED]',
       queryMode,
       ...intent,
@@ -71,7 +74,8 @@ export function commitPostAuthAdoption(plan, outcome, { t0, end, pushTrace, chan
     return decision;
   }
   if (state === 'stale' || state === 'aborted') {
-    pushTrace({ channel, gate: state, snapshotRetries: outcome.res?.snapshot_retries ?? 0, injected: 0, items: [] });
+    pushTrace({ channel, ...recallTraceIds(params, outcome.res), gate: state,
+      snapshotRetries: outcome.res?.snapshot_retries ?? 0, injected: 0, items: [] });
     return decision;
   }
 
@@ -85,14 +89,15 @@ export function commitPostAuthAdoption(plan, outcome, { t0, end, pushTrace, chan
   if (queryPlan.gate || privateQuery) {
     pushTrace({
       channel,
+      ...(!privateQuery && recallTraceIds(params, outcome.res)),
       query: traceQueryValue(cleanedQuery, privateQuery, worker),
       gate: privateQuery ? 'private_keyword' : queryPlan.reason || queryPlan.gate,
-      ...intent,
+      ...(!privateQuery && intent),
       injected: 0,
       elapsedMs: Number((performance.now() - t0).toFixed(2)),
       fallback: false,
       items: [],
-    });
+    }, privateQuery ? { noTrace: true } : undefined);
     return decision;
   }
 

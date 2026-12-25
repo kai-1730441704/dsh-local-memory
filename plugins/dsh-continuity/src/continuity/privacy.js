@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { eventFieldsMatch, eventMessage, eventsSince, protectedEvent, replaceOp, service } from '../runtime.js';
-import { isHumanMessage, messageText, privateRecord } from '../sanitizer.js';
+import { dialogueText, isHumanMessage, messageText, privateRecord } from '../sanitizer.js';
 import { hasCredential } from '../_shared/credentials.js';
 import { CAPSULE_NAME } from '../capsule.js';
 import { canDisclose, matchesScope } from './exposure.js';
 import { isNoOpAssistant } from './rules.js';
+import { stripRecentMessages } from './journal.js';
 
 export const MASK = '[早期对话摘要已因遗忘操作隐藏，请以当前对话和最新记忆库为准]';
 export const checkpoint = message => message?.source?.kind === 'compact-checkpoint';
@@ -68,6 +69,14 @@ export function checkpointSeq(session) {
   if (seq != null && checkpoint(eventMessage(eventAt(session, seq)?.data))) return seq;
 }
 
+const strippedCheckpoints = new WeakSet();
+function withoutRecent(message, inspect) {
+  const content = stripRecentMessages(messageText(message), inspect).trim();
+  const text = typeof message.text === 'string' ? stripRecentMessages(message.text, inspect).trim() : undefined;
+  return { ...message, ...(text !== undefined && { text }),
+    ...('content' in message && { content: Array.isArray(message.content) ? [{ type: 'text', text: content }] : content }) };
+}
+
 export function staleCheckpoint(session, epoch, meta, scope = undefined, messages = undefined) {
   if (!epoch) return false;
   const seq = checkpointSeq(session);
@@ -75,7 +84,10 @@ export function staleCheckpoint(session, epoch, meta, scope = undefined, message
   if ((epoch.workerForgetEpoch || epoch.localForgetRevision) && messages?.some(checkpoint)) {
     // A fresh head cannot attest another checkpoint carried by a mixed request.
     const heads = messages.filter(checkpoint);
-    if (heads.length !== 1 || seq == null || !isDeepStrictEqual(heads[0], derive(session, eventAt(session, seq)))) return true;
+    if (heads.length !== 1 || seq == null) return true;
+    const original = derive(session, eventAt(session, seq));
+    // Redispatch re-enters the stream hook. Recheck our own clone against the current log.
+    if (!isDeepStrictEqual(heads[0], strippedCheckpoints.has(heads[0]) ? withoutRecent(original) : original)) return true;
   }
   if (scope && meta?.source_scope && !matchesScope(meta.source_scope, scope)) return true;
   if (mismatch || meta?.worker_forget_epoch == null || meta?.local_forget_revision == null) {
@@ -87,13 +99,27 @@ export function staleCheckpoint(session, epoch, meta, scope = undefined, message
 
 export function maskCheckpoint(plugin, session, messages, policy) {
   if (!Array.isArray(messages) || !messages.some(checkpoint)) return messages;
-  let stale = true;
   try {
     const excluded = protectedSeqs(plugin, session);
-    stale = staleCheckpoint(session, forgetVector(plugin, policy), plugin.store.checkpointMeta(session.id), policy.scope, messages);
-    stale ||= excluded.size && (checkpointSeq(session) == null || excluded.has(checkpointSeq(session)));
+    const stale = staleCheckpoint(session, forgetVector(plugin, policy), plugin.store.checkpointMeta(session.id), policy.scope, messages)
+      || excluded.size && (checkpointSeq(session) == null || excluded.has(checkpointSeq(session)));
+    if (!stale) {
+      let result = messages;
+      for (const [i, m] of messages.entries()) {
+        if (!checkpoint(m)) continue;
+        let strip = false;
+        const clean = withoutRecent(m, body => {
+          strip ||= excluded.size > 0 || (body.trim() !== '' && !dialogueText(body)) || restrictedTurnText(plugin, body);
+        });
+        if (!strip) continue;
+        if (result === messages) result = messages.slice();
+        strippedCheckpoints.add(clean);
+        result[i] = clean;
+      }
+      return result;
+    }
   } catch { /* An unreadable epoch cannot authorize replay. */ }
-  if (!stale || !messages.some(m => checkpoint(m) && messageText(m) !== MASK)) return messages;
+  if (!messages.some(m => checkpoint(m) && (messageText(m) !== MASK || 'text' in m && m.text !== MASK))) return messages;
   return messages.map(m => !checkpoint(m) ? m : { ...m, ...('text' in m && { text: MASK }),
     content: typeof m.content === 'string' ? MASK : [{ type: 'text', text: MASK }] });
 }
@@ -116,6 +142,10 @@ export function restrictedMessage(plugin, message) {
     (part?.type === 'tool-result' || part?.type === 'tool-call') && hasSerializedCredential(part))) return true;
   if (message && toolResult(message) && hasSerializedCredential(message.result ?? message.output ?? '')) return true;
   if (message?.role !== 'user' || !isHumanMessage(message)) return false;
+  return restrictedTurnText(plugin, text);
+}
+
+function restrictedTurnText(plugin, text) {
   const checker = plugin?.dependencies?.isRestrictedTurnText ?? plugin?.config?.isRestrictedTurnText;
   if (typeof checker === 'function') return Boolean(checker(text));
   return /(?<!别|不要|不许|没有|没|不会)忘掉|(?:别|不要|不许)(?:再)?记(?!得)|不想聊/u.test(text);

@@ -24,7 +24,13 @@ from .core.worker_base import HOT_DIVIDER, HOT_SEPARATOR, JsonRpcError, WorkerCo
 from .llm_queue import LLMQueue, TaskRejected
 from .model_supervisor import HotPath, ModelSupervisor, inspect_model_assets
 from .policy import HISTORY, SERIOUS, clean_turn, excluded, fiction_or_meta, names_subject, private_text, proactive_source, serious_denial, turn_context
-from .retrieval_index import inspect_index_health
+from .retrieval_index import (
+    BACKENDS as SHADOW_BACKENDS,
+    expected_embed_model_sig,
+    inspect_index_health,
+    read_embed_model_sig,
+    record_embed_model_sig,
+)
 from .sandbox_guard import ROOT, allowed_path, cache_dir, connect, database_path
 from .schema import KINDS, PROTECTED, RETENTION, encode, ensure_memory_schema, ensure_queue_schema, ensure_search_indexes, read_mirror_payloads, transaction, write_mirror_payloads
 from .worker import (
@@ -163,7 +169,9 @@ class WorkerV2(WorkerCore):
         self._last_sweep = 0.0
         self._next_backfill = 0.0
         self._last_backfill = float("-inf")
+        self._embed_sig_checked = False
         self._recent_recall = {}
+        self._last_retrieval = None
         self._local_models = {
             k: dict(model=model, status="idle" if self.supervisor else "disabled", managed_pid=None, error=None)
             for k, model in (("embed", getattr(self._embedder, "model", None)), ("reranker", "0.6b"))
@@ -324,15 +332,91 @@ class WorkerV2(WorkerCore):
             "routeStatus": self.queue.route_status,
         }
 
+    def _expected_model_sig(self):
+        root = self.model_asset_root or getattr(self.supervisor, "model_asset_root", None)
+        if root is not None:
+            return expected_embed_model_sig(root)
+        if self.supervisor is not None:
+            env_root = (os.getenv("DSH_MEM_MODEL_ROOT") or "").strip() or None
+            return expected_embed_model_sig(env_root, allow_default=True)
+        return None
+
     def effective_config(self, params):
         assets = inspect_model_assets(self.model_asset_root)
-        return {**self.runtime_status(), "modelAssets": assets, "vectorIndexes": inspect_index_health(self._conn)}
+        return {
+            **self.runtime_status(),
+            "modelAssets": assets,
+            "vectorIndexes": inspect_index_health(self._conn, expected_model_sig=self._expected_model_sig()),
+        }
 
     def handle_health_status(self, params):
         with self._health_lock:
             result = super().handle_health_status(params, verified_fts=self._verified_fts)
         result["local_models"] = self._local_models_snapshot()
+        index_health = None
+        if self._conn is not None:
+            try:
+                index_health = inspect_index_health(self._conn, expected_model_sig=self._expected_model_sig())
+            except sqlite3.Error:
+                index_health = None
+        result["retrieval_health"] = self._retrieval_health(result["local_models"], index_health=index_health)
         return result
+
+    def _retrieval_health(self, local_models, index_health=None):
+        embed, reranker = local_models["embed"], local_models["reranker"]
+        last = self._last_retrieval or {}
+        last_fallback = last.get("embed_fallback") or last.get("rerank_fallback")
+        configured = self.supervisor is not None
+        idx = index_health if isinstance(index_health, dict) else {}
+        dirty_fts = int(idx.get("dirtyFts", 0))
+        eligible_chunks = int(idx.get("eligibleChunks", 0))
+        clean_fts_ready = bool(idx.get("cleanFtsReady", False))
+        vectors_ready = bool(idx.get("ready", False))
+        missing_tables = list(idx.get("missingTables") or [])
+        model_sig_mismatch = bool(idx.get("modelSigMismatch", False))
+        expected_vectors = int(idx.get("expectedVectors", 0))
+        level = "L3"
+        if self.l3_lockout:
+            degraded, reason = True, "l3_lockout"
+        elif not self.gpu_allowed:
+            degraded, reason = True, "gpu_disabled"
+        elif not configured:
+            degraded, reason = False, "models_unconfigured"
+        else:
+            level = self.hot_path.level(self.supervisor.ready("embed"), _recall._reranker_ready(self.supervisor))
+            degraded = level != "L0" or bool(last_fallback)
+            reason = None
+            if degraded:
+                reason = embed.get("error") or reranker.get("error") or last_fallback or f"hot_path_{level.lower()}"
+        index_reason = None
+        if missing_tables:
+            index_reason = "index_missing_tables"
+        elif model_sig_mismatch:
+            index_reason = "model_sig_mismatch"
+        elif dirty_fts > 0:
+            index_reason = "dirty_fts"
+        elif eligible_chunks > 0 and not clean_fts_ready:
+            index_reason = "index_not_ready"
+        elif configured and level != "L3" and expected_vectors > 0 and not vectors_ready:
+            index_reason = "vectors_not_ready"
+        if index_reason and (not degraded or index_reason in ("index_missing_tables", "model_sig_mismatch")):
+            degraded, reason = True, index_reason
+        return {
+            "level": level,
+            "degraded": degraded,
+            "reason": reason,
+            "index_reason": index_reason,
+            "configured": configured,
+            "embed_status": embed.get("status"),
+            "reranker_status": reranker.get("status"),
+            "last_level": last.get("level"),
+            "last_fallback": last_fallback,
+            "last_ts": last.get("ts"),
+            "dirty_fts": dirty_fts,
+            "vectors_ready": vectors_ready,
+            "index_missing_tables": missing_tables,
+            "model_sig_mismatch": model_sig_mismatch,
+        }
 
     def close(self):
         self._closing = True
@@ -378,7 +462,33 @@ class WorkerV2(WorkerCore):
         return _background._background_model(_facade, self)
 
     def _backfill_local(self):
-        return _background._backfill_local(_facade, self)
+        result = _background._backfill_local(_facade, self)
+        if (not self._embed_sig_checked
+                and not self.read_only
+                and not self._inference_busy.is_set()
+                and self.supervisor is not None
+                and self.supervisor.ready("embed")):
+            sig = self._expected_model_sig()
+            if not sig:
+                self._embed_sig_checked = True
+                return result
+            try:
+                with self._dispatch_lock, closing(connect(self.db_path, timeout=DATABASE_TIMEOUT)) as conn:
+                    has_sig = bool(read_embed_model_sig(conn))
+                    has_shadow = bool(conn.execute(
+                        "SELECT 1 FROM vectors WHERE backend IN (?,?) LIMIT 1", SHADOW_BACKENDS
+                    ).fetchone())
+                    has_dirty = bool(conn.execute(
+                        "SELECT 1 FROM vector_dirty WHERE backend IN (?,?) LIMIT 1", SHADOW_BACKENDS
+                    ).fetchone())
+                    if not has_sig and has_shadow and not has_dirty:
+                        with transaction(conn):
+                            record_embed_model_sig(conn, sig, overwrite=False)
+                    if has_sig or not has_shadow or not has_dirty:
+                        self._embed_sig_checked = True
+            except sqlite3.Error:
+                pass
+        return result
 
     def _hot_file_path(self, filename):
         return allowed_path(super()._hot_file_path(filename))
@@ -477,6 +587,7 @@ class WorkerV2(WorkerCore):
         return {**result, "epoch": self._bump_epoch()}
 
     def _refresh_after_forget(self):
+        self._last_retrieval = None
         self._pending_recalls.clear()
         self._recent_recall.clear()
         self._confirmed_turns.clear()

@@ -74,6 +74,7 @@ export const bootstrapMethods = {
     if (!resume) {
       record.resetAt = now;
       const parent = session.header?.parentSession;
+      const seeded = Boolean(parent || source === 'fork' || session.header?.isSeeded === true || (session.inheritedEventCount ?? 0) > 0);
       const parentId = typeof parent === 'string' ? parent : parent?.id ?? parent?.sessionId;
       if (parentId && !record.excluded.size && canDisclose(this.exposure(session.id), record)
           && canDisclose(this.exposure(parentId), this.live.get(parentId))) {
@@ -85,9 +86,9 @@ export const bootstrapMethods = {
         record.state = { ...record.state, ...parentState, cwd: record.state.cwd || parentState.cwd };
       }
       record.window = { scope: record.scope, updatedAt: 0, commitments: [] };
-      record.handoff = !parent && source === 'startup' ? freshHandoff(this.config.handoffPath, now) : '';
-      this.checkpoint(record, parent || source === 'fork' ? 'fork' : 'startup', { sync: false });
-      this.store.open(session.id, parent || source === 'fork' ? 'fork' : 'new_session', now);
+      record.handoff = seeded ? '' : freshHandoff(this.config.handoffPath, now);
+      this.checkpoint(record, seeded ? 'fork' : 'startup', { sync: false });
+      this.store.open(session.id, seeded ? 'fork' : 'new_session', now);
     } else {
       const saved = record.saved?.state;
       const existing = this.store.trigger(session.id);

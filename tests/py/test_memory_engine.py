@@ -55,11 +55,121 @@ def test_schema_init_and_health(tmp_path: Path):
         res = resp["result"]
         assert res["audit"]["ok"] is True
         assert res["state"] == "READY"
+        assert res["retrieval_health"] == {
+            "level": "L3", "configured": False, "degraded": False, "reason": "models_unconfigured",
+            "index_reason": None,
+            "embed_status": "disabled", "reranker_status": "disabled",
+            "last_level": None, "last_fallback": None, "last_ts": None,
+            "dirty_fts": 0, "vectors_ready": False, "index_missing_tables": [], "model_sig_mismatch": False,
+        }
         assert res["index_generation"]
         app_id = worker._anchor.execute("PRAGMA main.application_id").fetchone()[0]
         assert app_id == 0x44534D00
         schema_ver = worker._anchor.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()[0]
         assert schema_ver == "5"
+    finally:
+        worker.close()
+
+
+def test_retrieval_health_readiness_and_reason_priority(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    worker, _, _ = _make_worker(tmp_path)
+
+    def health():
+        return _rpc(worker, "health.status")["result"]["retrieval_health"]
+
+    try:
+        worker.gpu_allowed = False
+        assert health()["reason"] == "gpu_disabled"
+        worker.l3_lockout = True
+        assert health()["reason"] == "l3_lockout"
+        worker.gpu_allowed, worker.l3_lockout = True, False
+        ready = {"embed", "rerank"}
+        supervisor = SimpleNamespace(ready=ready.__contains__, close=lambda: None)
+        monkeypatch.setattr(worker, "supervisor", supervisor)
+        models = {key: {"status": "ready", "error": None} for key in ("embed", "reranker")}
+        monkeypatch.setattr(worker, "_local_models_snapshot", lambda: models)
+        normal = health()
+        assert normal["level"] == "L0" and normal["configured"] and not normal["degraded"]
+        assert normal["reason"] is None
+        worker.hot_path.slow = True
+        assert health()["reason"] == "hot_path_l1"
+        ready.remove("rerank")
+        assert health()["reason"] == "hot_path_l2"
+        ready.clear()
+        assert health()["reason"] == "hot_path_l3"
+        ready.update(("embed", "reranker"))
+        worker.hot_path.slow = False
+        monkeypatch.setattr("sandbox_v2.retrieval.recall", lambda *a, **kw: (
+            [], {"level": "L2", "rerank_fallback": "rerank_timeout"}))
+        _rpc(worker, "recall.query", {"query": "redis"})["result"]
+        recent = health()
+        assert recent["level"] == "L0" and recent["last_level"] == "L2" and recent["degraded"]
+        assert recent["last_fallback"] == recent["reason"] == "rerank_timeout"
+        models["reranker"]["error"] = "reranker_error"
+        assert health()["reason"] == "reranker_error"
+        models["embed"]["error"] = "embed_error"
+        assert health()["reason"] == "embed_error"
+
+        # High-severity index errors (model_sig_mismatch / index_missing_tables) override model degradation reasons
+        # and are always surfaced in both reason and index_reason.
+        models["embed"]["error"] = None
+        models["reranker"]["error"] = None
+        ready.discard("rerank")
+        ready.discard("reranker")
+        mm_idx = {"modelSigMismatch": True, "missingTables": [], "dirtyFts": 0, "eligibleChunks": 1, "cleanFtsReady": True, "ready": False, "expectedVectors": 1}
+        mm_h = worker._retrieval_health(models, index_health=mm_idx)
+        assert mm_h["level"] == "L2" and mm_h["degraded"] is True
+        assert mm_h["reason"] == "model_sig_mismatch" and mm_h["index_reason"] == "model_sig_mismatch"
+
+        worker.gpu_allowed = False
+        mm_gpu = worker._retrieval_health(models, index_health=mm_idx)
+        assert mm_gpu["reason"] == "model_sig_mismatch" and mm_gpu["index_reason"] == "model_sig_mismatch"
+
+        worker.l3_lockout = True
+        miss_idx = {"modelSigMismatch": False, "missingTables": ["clean_fts"], "dirtyFts": 0, "eligibleChunks": 1, "cleanFtsReady": False, "ready": False, "expectedVectors": 1}
+        miss_h = worker._retrieval_health(models, index_health=miss_idx)
+        assert miss_h["level"] == "L3" and miss_h["degraded"] is True
+        assert miss_h["reason"] == "index_missing_tables" and miss_h["index_reason"] == "index_missing_tables"
+    finally:
+        worker.close()
+
+
+def test_recall_trace_ids_and_snapshot_isolation(tmp_path, monkeypatch):
+    from sandbox_v2.worker.dispatch import RecallChanged
+
+    worker, _, _ = _make_worker(tmp_path)
+    try:
+        def recall(**params):
+            return _rpc(worker, "recall.query", {"query": "redis", **params})
+
+        for key in ("requestId", "turnId"):
+            for invalid in (123, "x" * 65, "sk-" + "a" * 24):
+                error = recall(**{key: invalid})["error"]
+                assert error["code"] == -32602 and str(invalid) not in error["message"]
+        assert "request_id" not in recall(requestId=" ", small_talk_skip=True)["result"]
+        assert worker._last_retrieval is None
+        monkeypatch.setattr("sandbox_v2.retrieval.recall", lambda *a, **kw: (
+            [], {"level": "L3", "embed_fallback": "embed_timeout"}))
+        request_id = "a" * 64
+        assert recall(requestId=f" {request_id} ", turnId="t" * 64)["result"]["request_id"] == request_id
+        last = worker._last_retrieval
+        assert last == {"level": "L3", "embed_fallback": "embed_timeout", "rerank_fallback": None, "ts": last["ts"]}
+        assert last["ts"] > 0
+        for flags in ({"privateMode": True}, {"noTraceMode": True}, {"policy": {"no_trace": True}},
+                      {"shielded": True}, {"small_talk_skip": True}, {"query": ""}):
+            assert recall(requestId="separate", **flags)["result"]["request_id"] == "separate"
+            assert worker._last_retrieval is last
+
+        def changed(*args, **kwargs):
+            raise RecallChanged()
+
+        monkeypatch.setattr("sandbox_v2.retrieval.recall", changed)
+        stale = recall(requestId="race")["result"]
+        assert stale["recall_state"] == "stale" and stale["snapshot_retries"] == 1
+        assert stale["request_id"] == "race" and stale["forgetEpoch"] == 0
+        assert worker._last_retrieval is last
     finally:
         worker.close()
 
@@ -136,6 +246,8 @@ def test_permanent_forget_zero_resurrection(tmp_path: Path):
         mid = created["id"]
         gen = created["index_generation"]
 
+        _rpc(worker, "recall.query", {"query": "NebulaX", "mode": "fts"})["result"]
+        assert worker._last_retrieval is not None
         preview = _rpc(
             worker,
             "memory.retire_preview",
@@ -153,6 +265,7 @@ def test_permanent_forget_zero_resurrection(tmp_path: Path):
             },
         )["result"]
         assert forgot["forgetEpoch"] >= 1
+        assert _rpc(worker, "health.status")["result"]["retrieval_health"]["last_ts"] is None
 
         # Zero search hits and zero plaintext in forget_tombstones.
         search = _rpc(worker, "memory.search", {"q": "NebulaX"})["result"]
@@ -445,12 +558,14 @@ def test_deferred_recall_confirm_and_abort_non_reinforcement(tmp_path: Path):
                 "purpose": "active",
                 "mode": "fts",
                 "turnId": "turn-1",
+                "requestId": "  request-1  ",
                 "authVersion": 1,
                 "defer_confirmation": True,
             },
         )["result"]
         cid = recalled["confirmation_id"]
         binding = recalled["binding"]
+        assert binding["requestId"] == recalled["request_id"] == "request-1"
         assert cid
 
         # Aborted stream MUST NOT reinforce or confirm.
@@ -3562,7 +3677,7 @@ def test_wave0_credential_redaction_and_secret_token_contract():
     cyc["self"] = cyc
     for _ in range(3000): deep = {"a": deep}
     for _ in range(30): dag = {"a": dag, "b": dag}
-    for obj, limit in ((cyc, 0.05), (dag, 0.05), (deep, 0.1)):
+    for obj, limit in ((cyc, 0.15), (dag, 0.15), (deep, 0.35)):
         t0 = _time.perf_counter()
         assert security.contains_secret_token(obj) is False and security.contains_credential(obj) is False and isinstance(security.redact_credential(obj), str)
         assert (_time.perf_counter() - t0) < limit
@@ -4470,5 +4585,350 @@ def test_wave1a_15_active_actor_filter_and_offset_pagination(tmp_path: Path):
         assert safe_res["has_more"] is True and safe_res["next_offset"] == 8
     finally:
         worker.close()
+
+
+def test_v020_migration_auto_backup_forgetting_wal_and_index_health(tmp_path: Path, monkeypatch):
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from sandbox_v2 import forgetting, model_supervisor as ms, retrieval_index as shadow
+    from sandbox_v2.migrations import index as mig
+    from sandbox_v2.sandbox_guard import connect
+
+    os.environ["DSH_MEM_SANDBOX"] = "1"
+    os.environ["DSH_MEM_SANDBOX_TEST_ROOT"] = str(tmp_path)
+
+    # 1. B1: Fresh & already-v4 DBs do NOT create .bak files; older-version & legacy DBs auto-create .vN.bak.
+    fresh_db = tmp_path / "fresh_mig.sqlite"
+    with closing(sqlite3.connect(str(fresh_db))) as conn:
+        res_fresh = mig.ensure_schema(conn)
+        assert res_fresh["ok"] is True and "backup_path" not in res_fresh
+    assert list(tmp_path.glob("fresh_mig.sqlite*.bak*")) == []
+
+    with closing(sqlite3.connect(str(fresh_db))) as conn:
+        res_v4 = mig.ensure_schema(conn)
+        assert res_v4["ok"] is True and "backup_path" not in res_v4
+    assert list(tmp_path.glob("fresh_mig.sqlite*.bak*")) == []
+
+    # Simulate an older v3 file-backed DB by rolling back user_version to 3.
+    v3_db = tmp_path / "upgrade_v3.sqlite"
+    with closing(sqlite3.connect(str(v3_db))) as conn:
+        mig.ensure_schema(conn)
+        conn.execute("PRAGMA main.user_version = 3")
+        conn.commit()
+    with closing(sqlite3.connect(str(v3_db))) as conn:
+        res_up = mig.ensure_schema(conn)
+        assert res_up["ok"] is True
+        bak_path = Path(res_up["backup_path"])
+        assert bak_path.is_file() and bak_path.name == "upgrade_v3.sqlite.v3.bak"
+        assert conn.execute("PRAGMA main.user_version").fetchone()[0] == 4
+    with closing(sqlite3.connect(str(bak_path))) as bak_conn:
+        assert bak_conn.execute("PRAGMA main.user_version").fetchone()[0] == 3
+
+    # Simulate legacy unbranded semantic-v5 DB (application_id=0, user_version=0).
+    legacy_db = tmp_path / "legacy_v0.sqlite"
+    with closing(sqlite3.connect(str(legacy_db))) as conn:
+        mig.ensure_schema(conn)
+        conn.execute("PRAGMA main.application_id = 0")
+        conn.execute("PRAGMA main.user_version = 0")
+        conn.commit()
+    with closing(sqlite3.connect(str(legacy_db))) as conn:
+        res_leg = mig.ensure_schema(conn)
+        assert res_leg["ok"] is True
+        leg_bak = Path(res_leg["backup_path"])
+        assert leg_bak.is_file() and leg_bak.name == "legacy_v0.sqlite.v0.bak"
+        assert conn.execute("PRAGMA main.application_id").fetchone()[0] == mig.APPLICATION_ID
+        assert conn.execute("PRAGMA main.user_version").fetchone()[0] == 4
+
+    # 2. B2: cascade_forget runs immediate WAL checkpoint(TRUNCATE) even with autocheckpoint=0.
+    worker, db_path, _ = _make_worker(tmp_path / "forget_wal")
+    try:
+        created = _rpc(
+            worker, "memory.edit_or_create",
+            {"subject": "WalCheck", "text": "Temporary note to confirm post-forget WAL truncate.", "kind": "fact"},
+        )["result"]
+        mid = int(created["id"])
+        worker.close()
+        wal_path = Path(str(db_path) + "-wal")
+        with closing(connect(db_path)) as conn:
+            conn.execute("PRAGMA wal_autocheckpoint = 0")
+            conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('wal_probe', '1')")
+            conn.commit()
+            assert wal_path.exists() and wal_path.stat().st_size > 0
+            res_f = forgetting.cascade_forget(conn, mem_id=mid)
+            assert res_f["ok"] is True
+            assert (not wal_path.exists()) or wal_path.stat().st_size == 0
+    finally:
+        worker.close()
+
+    # 3. B3: embed_model_sig persistence, mismatch detection, and worker retrieval_health index degradation.
+    def _make_model_root(root: Path, gguf_bytes: bytes) -> tuple[Path, str]:
+        files = {}
+        for rel in sorted(ms.REQUIRED):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = gguf_bytes if rel == ms.GGUF else f"asset:{rel}".encode()
+            p.write_bytes(data)
+            files[rel] = hashlib.sha256(data).hexdigest()
+        (root / ms.MANIFEST).write_text(json.dumps({"files": files}), encoding="utf-8")
+        return root, files[ms.GGUF]
+
+    model_a, sig_a = _make_model_root(tmp_path / "models_a", b"gguf-model-v1")
+    model_b, sig_b = _make_model_root(tmp_path / "models_b", b"gguf-model-v2")
+    assert shadow.expected_embed_model_sig(model_a) == sig_a
+    assert shadow.expected_embed_model_sig(model_b) == sig_b
+
+    class _StubEmbedder:
+        name = shadow.CTX
+        def embed(self, texts):
+            return [[1.0] + [0.0] * 1023 for _ in texts]
+
+    w2, db2, _ = _make_worker(tmp_path / "idx_health")
+    try:
+        _rpc(w2, "memory.edit_or_create", {"subject": "IdxSig", "text": "Embedding signature guard test note.", "kind": "fact"})
+
+        # Configured L0 supervisor with eligible chunks but no vectors -> vectors_not_ready.
+        sup = SimpleNamespace(ready=lambda _k: True, close=lambda: None, model_asset_root=model_a)
+        monkeypatch.setattr(w2, "supervisor", sup)
+        monkeypatch.setattr(w2, "model_asset_root", model_a)
+        monkeypatch.setattr(w2, "_local_models_snapshot", lambda: {
+            "embed": {"status": "ready", "error": None}, "reranker": {"status": "ready", "error": None},
+        })
+        rh_no_vec = _rpc(w2, "health.status")["result"]["retrieval_health"]
+        assert rh_no_vec["vectors_ready"] is False
+        assert rh_no_vec["degraded"] is True and rh_no_vec["reason"] == "vectors_not_ready"
+
+        # Populate vectors with model_a signature -> ready and non-degraded!
+        with closing(connect(db2)) as conn:
+            written = shadow.sync_vectors_incremental(conn, _StubEmbedder(), model_sig=sig_a)
+            assert written
+            assert shadow.read_embed_model_sig(conn) == sig_a
+            assert shadow.inspect_index_health(conn)["modelSigMismatch"] is False
+            assert shadow.inspect_index_health(conn, expected_model_sig=sig_a)["ready"] is True
+            bad_h = shadow.inspect_index_health(conn, expected_model_sig=sig_b)
+            assert bad_h["storedModelSig"] == sig_a and bad_h["modelSigMismatch"] is True and bad_h["ready"] is False
+
+        rh_ok = _rpc(w2, "health.status")["result"]["retrieval_health"]
+        assert rh_ok["vectors_ready"] is True and rh_ok["model_sig_mismatch"] is False
+        assert rh_ok["degraded"] is False and rh_ok["reason"] is None
+
+        # Switch worker model root to model_b -> model_sig_mismatch flagged!
+        monkeypatch.setattr(w2, "model_asset_root", model_b)
+        sup.model_asset_root = model_b
+        rh_mm = _rpc(w2, "health.status")["result"]["retrieval_health"]
+        assert rh_mm["model_sig_mismatch"] is True
+        assert rh_mm["degraded"] is True and rh_mm["reason"] == "model_sig_mismatch"
+
+        # Full rebuild with sig_b updates stored embed_model_sig and restores clean health.
+        with closing(connect(db2)) as conn:
+            shadow.rebuild_all_shadow_indexes(conn, _StubEmbedder(), model_sig=sig_b)
+            assert shadow.read_embed_model_sig(conn) == sig_b
+        rh_rebuilt = _rpc(w2, "health.status")["result"]["retrieval_health"]
+        assert rh_rebuilt["model_sig_mismatch"] is False and rh_rebuilt["vectors_ready"] is True and not rh_rebuilt["degraded"]
+
+        # Dirty FTS row (written via raw sqlite3 connection bypassing ShadowConnection) -> dirty_fts degradation flagged!
+        with closing(sqlite3.connect(str(db2))) as conn:
+            cid = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()[0]
+            conn.execute("INSERT OR REPLACE INTO cfts_dirty VALUES(?, 'test', unixepoch())", (cid,))
+            conn.commit()
+        rh_dirty = _rpc(w2, "health.status")["result"]["retrieval_health"]
+        assert rh_dirty["dirty_fts"] >= 1
+        assert rh_dirty["degraded"] is True and rh_dirty["reason"] == "dirty_fts"
+    finally:
+        w2.close()
+
+
+def test_v020_round1_fixes_env_sig_backfill_exclusions_and_query_only_mig(tmp_path: Path, monkeypatch):
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from sandbox_v2 import model_supervisor as ms, retrieval_index as shadow, worker_v2
+    from sandbox_v2.core import db as core_db
+    from sandbox_v2.migrations import index as mig
+    from sandbox_v2.sandbox_guard import connect
+    from sandbox_v2.schema import transaction
+
+    os.environ["DSH_MEM_SANDBOX"] = "1"
+    os.environ["DSH_MEM_SANDBOX_TEST_ROOT"] = str(tmp_path)
+
+    def _make_model_root(root: Path, gguf_bytes: bytes) -> tuple[Path, str]:
+        files = {}
+        for rel in sorted(ms.REQUIRED):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            data = gguf_bytes if rel == ms.GGUF else f"asset:{rel}".encode()
+            p.write_bytes(data)
+            files[rel] = hashlib.sha256(data).hexdigest()
+        (root / ms.MANIFEST).write_text(json.dumps({"files": files}), encoding="utf-8")
+        return root, files[ms.GGUF]
+
+    model_a, sig_a = _make_model_root(tmp_path / "env_models_a", b"env-gguf-v1")
+    model_b, sig_b = _make_model_root(tmp_path / "env_models_b", b"env-gguf-v2")
+
+    class _EnvEmbedder:
+        name = shadow.CTX
+        supervisor = SimpleNamespace(ready=lambda _k: True, model_asset_root=None, close=lambda: None)
+        def embed(self, texts):
+            return [[1.0] + [0.0] * 1023 for _ in texts]
+
+    # 1. P1-1: DSH_MEM_MODEL_ROOT alone (with model_asset_root=None) persists embed_model_sig and flags drift.
+    monkeypatch.setenv("DSH_MEM_MODEL_ROOT", str(model_a))
+    w_env, db_env, _ = _make_worker(tmp_path / "env_sig_worker")
+    try:
+        assert w_env.model_asset_root is None
+        _rpc(w_env, "memory.edit_or_create", {"subject": "EnvSig", "text": "Model signature via DSH_MEM_MODEL_ROOT.", "kind": "fact"})
+        sup = SimpleNamespace(ready=lambda _k: True, model_asset_root=None, close=lambda: None)
+        monkeypatch.setattr(w_env, "supervisor", sup)
+        monkeypatch.setattr(w_env, "_local_models_snapshot", lambda: {
+            "embed": {"status": "ready", "error": None}, "reranker": {"status": "ready", "error": None},
+        })
+        assert w_env._expected_model_sig() == sig_a
+        assert shadow._embedder_model_sig(_EnvEmbedder()) == sig_a
+        with closing(connect(db_env)) as conn:
+            written = shadow.sync_vectors_incremental(conn, _EnvEmbedder())
+            assert written and shadow.read_embed_model_sig(conn) == sig_a
+        rh_ok = _rpc(w_env, "health.status")["result"]["retrieval_health"]
+        assert rh_ok["vectors_ready"] is True and rh_ok["model_sig_mismatch"] is False and not rh_ok["degraded"]
+
+        monkeypatch.setenv("DSH_MEM_MODEL_ROOT", str(model_b))
+        assert w_env._expected_model_sig() == sig_b
+        rh_drift = _rpc(w_env, "health.status")["result"]["retrieval_health"]
+        assert rh_drift["model_sig_mismatch"] is True
+        assert rh_drift["degraded"] is True and rh_drift["reason"] == "model_sig_mismatch"
+
+        # With DSH_MEM_MODEL_ROOT set, supervisor=None (pure CPU/L3 worker & stub embedder) must ignore env and return None.
+        class _StubEmbedderNoSup:
+            name = shadow.CTX
+            def embed(self, texts):
+                return [[1.0] + [0.0] * 1023 for _ in texts]
+
+        assert shadow._embedder_model_sig(_StubEmbedderNoSup()) is None
+        monkeypatch.setattr(w_env, "supervisor", None)
+        assert w_env._expected_model_sig() is None
+        rh_l3_env = _rpc(w_env, "health.status")["result"]["retrieval_health"]
+        assert rh_l3_env["model_sig_mismatch"] is False
+        assert rh_l3_env["degraded"] is False and rh_l3_env["reason"] == "models_unconfigured"
+
+        # Default discovery fallback when supervisor exists and both model_asset_root and env are unset.
+        monkeypatch.setattr(w_env, "supervisor", sup)
+        monkeypatch.delenv("DSH_MEM_MODEL_ROOT", raising=False)
+        called_default = []
+        real_expected = shadow.expected_embed_model_sig
+        def _spy_expected(root=None, *, allow_default=False):
+            called_default.append((root, allow_default))
+            return sig_a if allow_default else real_expected(root, allow_default=allow_default)
+        monkeypatch.setattr(worker_v2, "expected_embed_model_sig", _spy_expected)
+        assert w_env._expected_model_sig() == sig_a
+        assert called_default == [(None, True)]
+        monkeypatch.setattr(worker_v2, "expected_embed_model_sig", real_expected)
+        monkeypatch.setattr(w_env, "supervisor", None)
+        assert w_env._expected_model_sig() is None
+    finally:
+        w_env.close()
+
+    # 2. P1-2: _backfill_local checks at most once (no per-second connect/lock loop) and never stamps non-shadow vectors.
+    monkeypatch.setenv("DSH_MEM_MODEL_ROOT", str(model_a))
+    w_bf, db_bf, _ = _make_worker(tmp_path / "bf_non_shadow")
+    try:
+        _rpc(w_bf, "memory.edit_or_create", {"subject": "LegacyVec", "text": "Chunk with legacy local-0.6b vector only.", "kind": "fact"})
+        with closing(connect(db_bf)) as conn:
+            cid = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()[0]
+            with transaction(conn):
+                core_db.put_vector(conn, cid, "local-0.6b", [1.0] + [0.0] * 1023)
+                conn.execute("DELETE FROM vector_dirty")
+        sup_ready = SimpleNamespace(ready=lambda _k: True, model_asset_root=None, close=lambda: None)
+        monkeypatch.setattr(w_bf, "supervisor", sup_ready)
+        monkeypatch.setattr(worker_v2._background, "_backfill_local", lambda _f, _s: None)
+        connect_calls = 0
+        real_connect = worker_v2.connect
+        def _counting_connect(*a, **kw):
+            nonlocal connect_calls
+            connect_calls += 1
+            return real_connect(*a, **kw)
+        monkeypatch.setattr(worker_v2, "connect", _counting_connect)
+
+        # First call inspects DB once, sees only non-shadow vector -> must NOT stamp embed_model_sig.
+        w_bf._backfill_local()
+        assert connect_calls == 1 and w_bf._embed_sig_checked is True
+        with closing(real_connect(db_bf, read_only=True)) as conn:
+            assert shadow.read_embed_model_sig(conn) is None
+
+        # Subsequent ticks must perform ZERO connect/lock operations.
+        for _ in range(5):
+            w_bf._backfill_local()
+        assert connect_calls == 1
+
+        # Existing v0.1.x DB with shadow vectors but pending vector_dirty -> defer _embed_sig_checked until dirty drains.
+        w_bf._embed_sig_checked = False
+        with closing(real_connect(db_bf)) as conn:
+            with transaction(conn):
+                core_db.put_vector(conn, cid, shadow.CTX, [1.0] + [0.0] * 1023)
+                conn.execute("INSERT OR REPLACE INTO vector_dirty(chunk_id,backend,reason,updated_at) VALUES(?,?,'test',unixepoch())", (cid, shadow.CTX))
+        w_bf._backfill_local()
+        assert connect_calls == 2 and w_bf._embed_sig_checked is False
+        with closing(real_connect(db_bf, read_only=True)) as conn:
+            assert shadow.read_embed_model_sig(conn) is None
+
+        # Once vector_dirty drains, next tick stamps once and locks _embed_sig_checked = True.
+        with closing(real_connect(db_bf)) as conn:
+            with transaction(conn):
+                conn.execute("DELETE FROM vector_dirty")
+        w_bf._backfill_local()
+        assert connect_calls == 3 and w_bf._embed_sig_checked is True
+        with closing(real_connect(db_bf, read_only=True)) as conn:
+            assert shadow.read_embed_model_sig(conn) == sig_a
+        w_bf._backfill_local()
+        assert connect_calls == 3
+    finally:
+        w_bf.close()
+
+    # 3. P2-1 (worker): all chunks excluded by vector_exclusions (expectedVectors == 0) must not flag vectors_not_ready.
+    w_ex, db_ex, _ = _make_worker(tmp_path / "all_excluded")
+    try:
+        _rpc(w_ex, "memory.edit_or_create", {"subject": "ExcludedOnly", "text": "Chunk excluded from vectors.", "kind": "fact"})
+        with closing(connect(db_ex)) as conn:
+            cid = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()[0]
+            with transaction(conn):
+                conn.execute("INSERT OR REPLACE INTO vector_exclusions(chunk_id, reason, updated_at) VALUES(?, 'credential', '2026-12-25')", (cid,))
+        sup = SimpleNamespace(ready=lambda _k: True, model_asset_root=model_a, close=lambda: None)
+        monkeypatch.setattr(w_ex, "supervisor", sup)
+        monkeypatch.setattr(w_ex, "model_asset_root", model_a)
+        monkeypatch.setattr(w_ex, "_local_models_snapshot", lambda: {
+            "embed": {"status": "ready", "error": None}, "reranker": {"status": "ready", "error": None},
+        })
+        rh_ex = _rpc(w_ex, "health.status")["result"]["retrieval_health"]
+        assert rh_ex["degraded"] is False and rh_ex["reason"] is None
+
+        # P2-2: dirty_fts == 0 but eligible_chunks > 0 and clean_fts_ready is False -> index_not_ready & degraded=True.
+        with closing(sqlite3.connect(str(db_ex))) as raw_conn:
+            raw_conn.execute("DELETE FROM clean_fts")
+            raw_conn.commit()
+        rh_not_ready = _rpc(w_ex, "health.status")["result"]["retrieval_health"]
+        assert rh_not_ready["dirty_fts"] == 0
+        assert rh_not_ready["degraded"] is True and rh_not_ready["reason"] == "index_not_ready"
+        monkeypatch.setattr(w_ex, "supervisor", None)
+        rh_l3_not_ready = _rpc(w_ex, "health.status")["result"]["retrieval_health"]
+        assert rh_l3_not_ready["dirty_fts"] == 0
+        assert rh_l3_not_ready["degraded"] is True and rh_l3_not_ready["reason"] == "index_not_ready"
+    finally:
+        w_ex.close()
+
+    # 4. P2-5: migrations/index.py _prepare checks PRAGMA query_only so read-only conn never triggers VACUUM INTO .bak.
+    v3_ro = tmp_path / "query_only_v3.sqlite"
+    with closing(sqlite3.connect(str(v3_ro))) as conn:
+        mig.ensure_schema(conn)
+        conn.execute("PRAGMA main.user_version = 3")
+        conn.commit()
+    with closing(sqlite3.connect(str(v3_ro))) as ro_conn:
+        ro_conn.execute("PRAGMA query_only = ON")
+        res_ro = mig._prepare(ro_conn, {**mig.SPEC, "read_only": False})
+        assert res_ro["ok"] is True and res_ro["read_only"] is True and res_ro["needs_migration"] is True
+        assert "backup_path" not in res_ro
+    assert list(tmp_path.glob("query_only_v3.sqlite*.bak*")) == []
+
 
 

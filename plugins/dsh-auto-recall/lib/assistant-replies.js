@@ -38,7 +38,7 @@ export function registerAssistantReplies({
         || (kind && !['assistant','model'].includes(kind)) || !text || isNoOpOrSuppressedAssistant(msg)
         || /^<NO_OP>|<proactive|dsh-memory:/iu.test(originalText(msg))
         || matchesPrivateKeyword(text);
-      req.pendingReply = invalid ? null : { text, id, said_at: saidAt(msg, event.timestamp) };
+      req.pendingReply = invalid ? null : { text, id, said_at: saidAt(msg, event.time ?? event.timestamp) };
       return;
     }
     if (event?.type !== 'turn/end') return;

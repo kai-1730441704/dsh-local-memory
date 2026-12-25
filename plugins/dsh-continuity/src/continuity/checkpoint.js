@@ -129,14 +129,29 @@ export const checkpointMethods = {
     }
   },
 
-  async requestError({ agent, failure, signal } = {}, next) {
+  async requestFinish({ agent, reason, signal } = {}, next) {
+    if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return await next();
+    return await this.requestError({ agent, failure: reason.failure, signal }, next, 'finish');
+  },
+
+  async requestError({ agent, failure, signal } = {}, next, hook = 'error') {
     const session = agent?.session;
-    if (failure?.code !== OVERFLOW || !this.canTrack(session, agent)) return next();
-    const deadline = hardFlushDeadline(signal);
+    if (failure?.code !== OVERFLOW || !this.canTrack(session, agent)) return await next();
     const record = this.guard(session.id, () => this.record(session));
     if (record) {
+      // Some hosts emit both hooks. Older hosts may omit the request signal.
+      const prior = record.lastOverflow;
+      const now = performance.now();
+      if (prior && prior.hook !== hook && (signal && prior.signal
+        ? signal === prior.signal : record.hardFlush || now - prior.at < 500)) return await next();
+      const overflow = { hook, signal, at: now };
+      record.lastOverflow = overflow;
       record.overflowRecovery = true;
-      await untilAborted(this.guard(session.id, () => this.flush(record, 'hard', 'context_overflow')), deadline);
+      try {
+        await this.guard(session.id, () => untilAborted(this.flush(record, 'hard', 'context_overflow'), hardFlushDeadline(signal)));
+      } finally {
+        overflow.at = performance.now();
+      }
     }
     try {
       return await next();

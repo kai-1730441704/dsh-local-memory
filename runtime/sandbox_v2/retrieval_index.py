@@ -1,12 +1,14 @@
 """Shadow routes. The triggers only enqueue keys and never call a UDF."""
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
 import unicodedata
 from collections import OrderedDict
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 
@@ -16,7 +18,57 @@ from .sandbox_guard import check_connection
 from .migrations.statements import BACKENDS, CHUNK_UPDATE, CTX, RAW, SHADOW
 
 
-def inspect_index_health(conn):
+EMBED_MODEL_SIG_KEY = "embed_model_sig"
+
+
+def read_embed_model_sig(conn):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+        return None
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (EMBED_MODEL_SIG_KEY,)).fetchone()
+    val = str(row[0]).strip() if row and row[0] is not None else ""
+    return val or None
+
+
+def record_embed_model_sig(conn, sig, *, overwrite=False):
+    val = str(sig).strip() if sig else ""
+    if not val:
+        return
+    if overwrite or not read_embed_model_sig(conn):
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (EMBED_MODEL_SIG_KEY, val))
+
+
+def expected_embed_model_sig(model_asset_root=None, *, allow_default=False):
+    if model_asset_root is None and not allow_default:
+        return None
+    from .model_supervisor import GGUF, MANIFEST, inspect_model_assets
+    report = inspect_model_assets(model_asset_root)
+    if not report.get("ok"):
+        return None
+    try:
+        files = json.loads((Path(report["root"]) / MANIFEST).read_bytes()).get("files") or {}
+        digest = files.get(GGUF)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return digest.lower() if isinstance(digest, str) and len(digest) == 64 else None
+
+
+def _embedder_model_sig(embedder, explicit=None):
+    if explicit:
+        return str(explicit).strip() or None
+    sig = getattr(embedder, "model_sig", None)
+    if isinstance(sig, str) and sig.strip():
+        return sig.strip()
+    sup = getattr(embedder, "supervisor", None)
+    root = getattr(embedder, "model_asset_root", None) or getattr(sup, "model_asset_root", None)
+    if root is not None:
+        return expected_embed_model_sig(root)
+    if sup is not None:
+        env_root = (os.getenv("DSH_MEM_MODEL_ROOT") or "").strip() or None
+        return expected_embed_model_sig(env_root, allow_default=True)
+    return None
+
+
+def inspect_index_health(conn, *, expected_model_sig=None):
     """Inspect one read snapshot, including the change feed used to populate ram_block."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     live = (conn.execute("SELECT count(*) FROM chunks WHERE status='live'").fetchone()[0]
@@ -67,7 +119,11 @@ def inspect_index_health(conn):
         report[profile] = dict(backend=backend, rows=len(present), usable=len(expected & usable),
                                missing=len(expected - present), extra=len(present - expected),
                                invalid=len(present - usable), ready=ready)
-    report["ready"] = report["c1_live"]["ready"] and report["v2_safe"]["ready"]
+    stored_sig = read_embed_model_sig(conn) if "meta" in tables else None
+    mismatch = bool(expected_model_sig and stored_sig and stored_sig != expected_model_sig)
+    report["storedModelSig"] = stored_sig
+    report["modelSigMismatch"] = mismatch
+    report["ready"] = report["c1_live"]["ready"] and report["v2_safe"]["ready"] and not mismatch
     return report
 
 
@@ -292,13 +348,14 @@ def _embed_many(embedder, texts):
     return vecs
 
 
-def sync_vectors_incremental(conn, embedder, limit=None, *, allowed=lambda: True, lock=None, batch_size=1):
+def sync_vectors_incremental(conn, embedder, limit=None, *, allowed=lambda: True, lock=None, batch_size=1, model_sig=None):
     from . import retrieval
     if getattr(embedder,"name",CTX) in ("local-0.6b","local-4b"):
         raise ValueError("legacy embeddings are incompatible")
     if conn.in_transaction:
         raise ValueError("commit before inference")
     eff_batch = max(1, int(batch_size or 1))
+    resolved_sig = _embedder_model_sig(embedder, model_sig)
     guard = lock or nullcontext()
     with guard:
         sync_clean_fts_incremental(conn)
@@ -383,6 +440,8 @@ def sync_vectors_incremental(conn, embedder, limit=None, *, allowed=lambda: True
                 conn.execute("INSERT OR REPLACE INTO vector_inputs VALUES(?,?,?,?,?)",
                              (cid, be, item["digest"], item["digest"] if be == CTX else "", job["updated_at"]))
                 conn.execute("DELETE FROM vector_dirty WHERE chunk_id=? AND backend=?", (cid, be))
+            if resolved_sig and cleared:
+                record_embed_model_sig(conn, resolved_sig, overwrite=False)
         return not stopped
 
     pending = []
@@ -435,14 +494,18 @@ def migrate_paired_indexes(conn, prepared):
     return report
 
 
-def rebuild_all_shadow_indexes(conn, embedder):
+def rebuild_all_shadow_indexes(conn, embedder, *, model_sig=None):
     install_shadow_schema(conn)
+    resolved_sig = _embedder_model_sig(embedder, model_sig)
     with transaction(conn):
         for table in ("retrieval_features","clean_fts","cfts_dirty","vector_dirty","vector_inputs","vector_exclusions"):
             conn.execute(f"DELETE FROM {table}")
         conn.execute("DELETE FROM vectors WHERE backend IN (?,?)", BACKENDS)
+        conn.execute("DELETE FROM meta WHERE k=?", (EMBED_MODEL_SIG_KEY,))
+        if resolved_sig:
+            record_embed_model_sig(conn, resolved_sig, overwrite=True)
         conn.execute("INSERT INTO cfts_dirty SELECT id,'rebuild',unixepoch() FROM chunks")
-    return sync_vectors_incremental(conn,embedder)
+    return sync_vectors_incremental(conn, embedder, model_sig=resolved_sig)
 
 
 _ram = OrderedDict()

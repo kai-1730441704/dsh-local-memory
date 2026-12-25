@@ -18,20 +18,21 @@ function checkPeer(peer) {
 // A supplied webServer peer is authoritative. Legacy admission must also provide
 // a principal on success. A rejection-only adapter can still report 401 or 403.
 export function createOwnerCheck(ctx) {
-  let active;
-  try {
-    ctx?.inject?.(['connection', 'connection.authentication'], scope => {
-      const binding = { scope };
-      active = binding;
-      return () => { if (active === binding) active = undefined; };
-    });
-  } catch {
-    active = undefined;
+  const bindings = new Set();
+  for (const key of ['connection:authentication', 'connection.authentication']) {
+    try {
+      ctx?.inject?.(['connection', key], scope => {
+        const binding = { scope };
+        bindings.add(binding);
+        return () => { bindings.delete(binding); };
+      });
+    } catch { /* The other DSH version may reject this key. */ }
   }
 
   return (conn, req, peer) => {
     try {
       if (peer !== undefined) return checkPeer(peer);
+      const active = [...bindings].at(-1);
       const connection = active ? active.scope.connection : conn;
       const admit = typeof connection?.admit === 'function';
       const decision = admit ? connection.admit(req) : connection?.requestRejection?.(req);

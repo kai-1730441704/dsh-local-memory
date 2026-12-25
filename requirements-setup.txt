@@ -1,0 +1,2 @@
+# Optional model asset download helper for scripts/setup-models.py
+huggingface_hub>=0.25,<2.0

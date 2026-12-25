@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from collections import defaultdict, Counter
 
@@ -300,6 +301,10 @@ def cascade_forget(conn, *, mem_id=None, chunk_id=None, source=None, session_id=
         if notify:
             notify(info)
         resume_cleanup(conn)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        except sqlite3.OperationalError:
+            pass
     return dict(ok=not counts["abort_failed"], permanent=True, **info, removed=dict(counts),
                 mirrors=4, cache_sessions=sorted(t.sessions), tombstones=len(hashes),
                 scope="Local memories, derived chunks, queues, and JSONL mirrors. External chat logs and backups are outside scope.")

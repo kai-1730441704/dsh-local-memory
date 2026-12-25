@@ -208,9 +208,11 @@ function verifyInVm(source, expectedDeps) {
   if (!loadedDeferred || loadedDeferred.id !== 'dsh-memory-panel' || typeof loadedDeferred.factory !== 'function') {
     throw new Error('[vm:deferred] __ModuleLoader__.load did not register factory function');
   }
-  const mod = { exports: {} };
-  loadedDeferred.factory(mockRequire, mod.exports, mod);
-  runApplyCheck(mod.exports.default, 'deferred');
+  const returned = loadedDeferred.factory(mockRequire);
+  if (typeof returned !== 'object' || typeof (returned?.apply || returned?.default?.apply) !== 'function') {
+    throw new Error('[vm:deferred] factory(require) must return plugin exports');
+  }
+  runApplyCheck(returned.apply ? returned : returned.default, 'deferred');
 
   for (const dep of requestedModules) {
     if (!expectedDeps.includes(dep)) {
@@ -289,12 +291,15 @@ async function main() {
     '    style.textContent = PANEL_CSS;',
     '    document.head.appendChild(style);',
     '  }',
-    '  function factory(require, exports, module) {',
+    '  function factory(require, exportsArg, moduleArg) {',
     '    ensurePanelStyles();',
+    '    var module = moduleArg || { exports: exportsArg || {} };',
+    '    var exports = exportsArg || module.exports;',
     jsBody,
-    '    if (module && module.exports && module.exports !== exports && module.exports.default && !exports.default) {',
+    '    if (module.exports && module.exports !== exports && module.exports.default && !exports.default) {',
     '      exports.default = module.exports.default;',
     '    }',
+    '    return module.exports;',
     '  }',
     '  const loader = globalThis.window?.__ModuleLoader__;',
     '  if (typeof loader?.load === \'function\') {',

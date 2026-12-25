@@ -11,6 +11,7 @@ import {
 import { allowsZoneEvidence, preflightGate } from './auth-gate.js';
 import { answerWindow, retainedBody } from '../window.js';
 import { sanitizeTraceItems } from './decision.js';
+import { retrievalTraceFields } from './recall-fetch.js';
 import { withoutContested } from './correction.js';
 import { withProvenance } from './hot-ranking.js';
 import { formatAttributionStamp } from './injection-format.js';
@@ -55,7 +56,7 @@ export function projectToolLoading(tool, provider, model) {
 export function createActiveTool({ adoption,
   ctx, config, runtimeConfig, counters, turnRequests, recallByTurn, getWorker, isQqOrigin,
   resolveMoodExposure, matchesPrivateKeyword, filterAllowedRecallItems, containsCredential,
-  pushTrace,
+  pushTrace, runtimeState,
 }) {
   let registered = false;
   const available = () => runtimeConfig.enabled === true && runtimeConfig.activeRecallEnabled
@@ -65,20 +66,21 @@ export function createActiveTool({ adoption,
     const attempts = new WeakMap();
     const tool = {
       name: 'dsh_memory_search',
+      host: 'independent',
       description: '补查长期记忆。每轮最多四次调用、两次不同查询，每次至多五条原文。可用英文技术词或中英混合检索。若需按人物筛选可填 actor，若返回 hasMore 可用 offset 翻页；若自动回忆索引或相对路径已指向具体文件和小节（如 svg-effects.md §6.4），且当前提示缺少正文，请填 source 和 section 精准调取原文。',
       timeoutMs: ACTIVE_TIMEOUT_MS + 500,
       parameters: {
         type: 'object', additionalProperties: false, required: ['query'],
         properties: {
-          query: { type: 'string', minLength: 1, maxLength: ACTIVE_QUERY_CHARS,
-            description: '具体对象加待查属性，保留原始标识符。已指定文档时可用简短关键词。' },
-          source: { type: 'string', minLength: 1, maxLength: ACTIVE_FILTER_CHARS,
-            description: '文档相对路径或文件名子串，如 svg-effects.md。' },
-          section: { type: 'string', minLength: 1, maxLength: ACTIVE_FILTER_CHARS,
-            description: '小节标题子串或节号，如 License Tier 或 6.4。' },
-          actor: { type: 'string', minLength: 1, maxLength: ACTIVE_ACTOR_CHARS,
-            description: '可选人物或发言人姓名过滤，如 Caroline。' },
-          offset: { type: 'integer', minimum: 0, maximum: 24,
+          query: { type: 'string',
+            description: `具体对象加待查属性（1-${ACTIVE_QUERY_CHARS} 字符），保留原始标识符。已指定文档时可用简短关键词。` },
+          source: { type: 'string',
+            description: `文档相对路径或文件名子串（1-${ACTIVE_FILTER_CHARS} 字符），如 svg-effects.md。` },
+          section: { type: 'string',
+            description: `小节标题子串或节号（1-${ACTIVE_FILTER_CHARS} 字符），如 License Tier 或 6.4。` },
+          actor: { type: 'string',
+            description: `可选人物或发言人姓名过滤（1-${ACTIVE_ACTOR_CHARS} 字符），如 Caroline。` },
+          offset: { type: 'integer',
             description: '可选翻页偏移（0-24），仅在上一页返回 hasMore 时传入 nextOffset。' },
         },
       },
@@ -467,20 +469,23 @@ export function createActiveTool({ adoption,
         });
         const cold = archiveIds.map(id=>coldMatches.find(it=>it.archive_id===id)).filter(Boolean);
         const survivors = [...hot,...cold];
-        if (!isLifeSession && !cached) {
+        if (!isLifeSession && !cached && !exposure.noTrace && !postExposure.noTrace
+            && !runtimeConfig.noTraceMode && !runtimeConfig.privateMode) {
           const turnPlatform = turn.source?.platform ?? turn.meta?.source?.platform;
+          const fields = (counters.retrievalTraceFields ?? retrievalTraceFields)(params, result, runtimeState);
           pushTrace({
+            ...fields,
             channel: isQqOrigin(turnPlatform, sessionId, turn.source?.rpcId ?? turn.meta?.source?.rpcId)
               ? 'qq' : String(turnPlatform || 'tool'),
-            query: postExposure.noTrace ? '[REDACTED_NO_TRACE]' : (survivors.some((item) => item.privacy === 'private') ? '[REDACTED]' : '[MASKED]'),
+            query: survivors.some((item) => item.privacy === 'private') ? '[REDACTED]' : '[MASKED]',
             gate: 'active_search',
             backendUsed: result?.backend_used || null,
             rerankModelUsed: result?.rerank_model_used || null,
             rerankMs: result?.rerank_ms ?? null,
-            rerankFallback: result?.rerank_fallback || null,
             injected: 0, evidenceCount: survivors.length, elapsedMs: elapsed(),
-            fallback: false, items: sanitizeTraceItems(survivors, false),
-          }, { noTrace: postExposure.noTrace });
+            fallback: Boolean(fields.rerankFallback || fields.embedFallback || ['L2', 'L3'].includes(fields.level)),
+            items: sanitizeTraceItems(survivors, false),
+          });
         }
         if (survivors.length) {
           const autonomous = isLifeSession || isProactiveWake;

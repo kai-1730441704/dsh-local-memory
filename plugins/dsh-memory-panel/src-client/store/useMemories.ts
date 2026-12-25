@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { messageOf, type RecordData } from '../core/api';
-import type { Session } from './usePanelSession';
+import { forgetNotice, type Session } from './usePanelSession';
 import type { Injection } from './useInjection';
 import { canItemRetire } from '../core/format';
 
@@ -210,7 +210,7 @@ export function useMemories(session: Session, injection: Injection) {
     const targetKey = String(item.target_key || item.id || '');
     setForgetBusy(true);
     try {
-      await callApi('forget', {
+      const receipt = await callApi('forget', {
         target_type: item.target_type || item.kind || 'memory',
         target_key: targetKey,
         target_revision: item.target_revision || null,
@@ -224,7 +224,7 @@ export function useMemories(session: Session, injection: Injection) {
       setItems((prev) => prev.filter((x) => x.id !== item.id));
       if (selectedId === item.id) setSelectedId(null);
       if (editingId === item.id) setEditingId(null);
-      setStatusNotice(`已永久遗忘「${item.subject || targetKey}」`);
+      setStatusNotice(forgetNotice(receipt) || '已永久遗忘');
       await loadOverview();
     } catch (err) {
       if (mountedRef.current) setErrorMsg(messageOf(err));
@@ -293,7 +293,7 @@ export function useMemories(session: Session, injection: Injection) {
     createForm,
     setCreateForm,
     undoBanner,
-    statusNotice,
+    statusNotice: statusNotice || session.forgetStatus,
     setStatusNotice,
     forgetTarget,
     setForgetTarget,

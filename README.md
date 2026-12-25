@@ -1,263 +1,165 @@
 # dsh-local-memory
 
-**Local-first personal long-term memory & context-continuity suite for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai)** — built to serve **both daily conversational companionship and engineering/work workflows** on a single local machine.
+**面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 的本地优先个人长期记忆与上下文连续性底座** — 单机部署、零外部数据库服务，**兼顾长期陪伴对话与工程工作记忆**。
 
-It combines three decoupled Cordis plugins (`dsh-memory-panel`, `dsh-auto-recall`, `dsh-continuity`) with a standalone SQLite WAL + FTS5 + **dual-0.6B** Python retrieval worker (`Qwen3-Embedding-0.6B` + pruned-head packed-SDPA `Qwen3-Reranker-0.6B`), bringing evidence-grounded compaction, KV-cache-aware tool pruning, stream-aware memory adoption, write-path deduplication/supersession, and directed-cascade permanent erasure into one auditable local runtime.
-
-> **中文简介**：面向 DeepSeek Harness (DSH) 的本地优先个人长期记忆与上下文连续性插件套件，**兼顾日常对话陪伴与工程/工作流场景**。包含三个可独立或协同运行的 Cordis 插件（`dsh-memory-panel` 记忆治理面板与 Worker 托管、`dsh-auto-recall` 意图/证据门控自动召回与主动检索工具、`dsh-continuity` 证据锚定式上下文压缩与 KV-Cache 感知裁剪）以及独立 Python SQLite/双 0.6B 神经检索 Worker（`runtime/sandbox_v2/worker_v2.py`）。支持零 GPU 纯 SQLite FTS5 降级模式（`L3`）与本机双 0.6B 完整模式（`L0`，实测显存增量合计约 **2.45 GiB / 2,510.3 MiB**）。
+> **English Summary**: `dsh-local-memory` is a local-first, pluggable long-term memory and context-continuity foundation for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai), serving both daily conversational companionship and technical workflows on a single machine. It pairs three decoupled Cordis plugins (`dsh-memory-panel`, `dsh-auto-recall`, `dsh-continuity`) with a standalone SQLite WAL + FTS5 + dual-0.6B Python worker (`Qwen3-Embedding-0.6B` + pruned-head packed-SDPA `Qwen3-Reranker-0.6B`, ~2.45 GiB VRAM delta in `L0`, or zero-GPU CPU `L3` fallback). Beyond hybrid retrieval and low false-recall gating, it provides write-path noise filtering, automatic deduplication/supersession, evidence-grounded compaction with KV-cache-aware tool pruning, directed-cascade permanent erasure, and stdlib-only backup/restore ops CLIs.
 
 ---
 
-## Positioning & Core Capabilities
+## 定位与适用场景
 
-Most agent memory prototypes stop at vector similarity and prompt insertion, leaving daily noise pollution, false-recall drift, compaction hallucination, KV-cache thrashing, and incomplete deletion unresolved. `dsh-local-memory` targets the full local lifecycle across **daily dialogue** and **technical work**:
+大多数 Agent 记忆原型只停留在“向量相似度 + 拼进提示词”，长期使用很快会遇到日常噪点污染、误召回串台、跨日时间错位、长对话压缩幻觉、工具残留拖垮 KV-Cache 以及删不干净等问题。`dsh-local-memory` 将上述完整生命周期收口到一套可审计的本地运行时中：
 
-1. **Dual-Mode Recall + Context Continuity (`dsh-auto-recall` + `dsh-continuity`)**:
-   - **Daily & work separation**: `dsh-continuity` isolates transient coding context (`cwd`, active file paths, open todos) inside a 4-hour TTL **work fold (`【工作折页】`)** so work progress survives compaction without leaking stale paths into casual conversation.
-   - **Evidence-grounded structured compaction (`compaction.js`, `journal.js`, `evidence.js`)**: Intercepts DSH compaction streams and enforces structured summaries (`【此刻】/【延续】/【近事】`) backed by atomic `§ops:` (`add`/`upd`/`drop`) edits verified via HMAC against real user turns, with 7-day carry freshness, max 2 carry generations (`↻0→↻2`), relative-date anchoring, credential stripping, token-budget trimming, and mid-stream fail-closed revocation.
-   - **KV-cache-aware idle tool pruning (`pruner.js`, `cache-audit.js`)**: Evaluates oversized `tool/result` residue (>8 KiB) against one-time prefix KV-cache refill cost vs discounted future read savings (`worthPruning`) before pruning during idle maintenance.
-2. **Low-FPR Host + Neural Retrieval (`dsh-auto-recall` + modular `sandbox_v2/retrieval*.py` & `c1*.py` + `bitemporal.py`)**:
-   - Combines normalized FTS5 (`clean_fts`), official asymmetric `Qwen3-Embedding-0.6B` query/document encoding, zero-DDL bi-temporal relative-date anchoring (`bitemporal.py`), short-reply `turn_next` adjacency leads + `active` `±1` `sibling_context` (with fail-closed privacy checks), `[Photo: ...]` tail salience preservation, stateless single-GEMM algebraic PRF (with actor-conflict exclusion), orthogonal-residual, 1-hop diffusion, dual-0.6B asymmetric bilingual facet projection (`D_F = raw_mat @ F_d.T`, `P_intent`), and DF-gated single-hop bridge-entity `clean_fts` probing (`retrieval_expand.py`), fragment stitching, `dense_span` windowing, task-routed `Qwen3-Reranker-0.6B` cross-encoding (`strict_attr` on `auto`, `partial_fact` on multi-hop `active`, `clue` on general/temporal/open-domain `active`) with core-pinned `16->32` Pass-2 packed-SDPA tail expansion (`HotPath` isolated to Pass-1 latency), submodular aspect-coverage + Float32 cosine MMR selection (adaptive `3 -> 8` `active` multi-hop expansion with Slot-1 R@1 lock), two-regime split-conformal `rr_margin` abstention + structured `rr_evidence.premise_flags` (`c1_gate.py`), zero-dictionary cross-lingual neural alignment, counterfactual speaker-veto dominance, active-only `{actor, offset}` pagination + filtered zero-hit `drop_filter` hint on `dsh_memory_search`, chronological rendering that preserves warm natural Chinese phrasing in daily `auto` chat, host-side intent planning (`planRecallQuery`), and Qwen3-BPE-budgeted evidence grading (`evidence.js`) — cutting hard-negative false-recall rate from **95.0% (`L3`) to 0.00% (`0/60`)** on both backend `L0` and full-stack `dsh-auto-recall` while achieving **100.0% (`60/60`) `auto` admission & Recall@3** (R@1 `98.33%`).
-   - **Stream-aware adoption (`adoption.js`)**: Recalled items carry signed `confirmation_id` + `binding` (`forgetEpoch`, `authVersion`, `contentHash`). Aborted or errored streams never trigger `recall.confirm`, so failed turns never reinforce memory half-life. Invalidated `dsh_memory_search` tool outputs are scrubbed to `[memory result expired]`.
-3. **Write-Path Pre-Storage Governance (`windows.py`, `cloud_schema.py`, `dynamics_engine.py`)**:
-   - **Dual-track windowing**: Buffers ordinary dialogue into 7-turn distillation batches (**85.7% fewer cloud calls**) while committing explicit hard rules synchronously into `L_pinned` in **126.4 ms**.
-   - **Anti-hallucination verbatim grounding**: Rejects negation flips, third-party preferences/reported speech, bare anaphora, fiction/roleplay framing, and credentials before anything enters SQLite; automatically demotes jokes (`T0_1d`) and one-off requests (`T1_7d`).
-   - **Automatic 0.6B vector dedup & single-slot supersession (`merge_long_neighbors`)**: Retires near-duplicate `L_long` memories and outdated single-slot values automatically once local embeddings arrive, recording `supersession_links` so queries for obsolete terms retrieve the **live successor** without resurrecting retired text.
-   - **Same-transaction `ShadowConnection` indexing**: Flushes `clean_fts` inside the committing SQLite transaction for zero asynchronous index drift.
-4. **Directed-Cascade Permanent Erasure (`forgetting.py`, `dsh-memory-panel/lib/governance.js`, `dsh-continuity/src/continuity/privacy.js`)**:
-   - `memory.forget` cascades across live memories, chunks, both FTS5 tables (`optimize`), vectors, edges, cold archive, prospective loops, and pending tasks, writes **SHA-256-only tombstones** (zero plaintext on disk), increments `forgetEpoch`, blocks re-ingestion (`permanently_forgotten`), and automatically propagates `forgetEpoch` to `dsh-auto-recall` (tool scrubbing) and `dsh-continuity` (stale compacted summary masking).
-5. **Hot-Layer CAS, Correction Invariant & Rollback (`hot.py`, `core/governance.py`)**:
-   - Pinned hot files (`USER.md` 8 KiB / `MEMORY.md` 17 KiB) enforce SHA-256 optimistic concurrency (`hot.propose` -> `hot.apply`), double-confirmation before removing any `correction` rule, crash recovery intents (`hot_write_intents`), and exact byte-level `oplog.rollback`.
-6. **Pruned-Head Packed-SDPA Dual-0.6B Supervisor (`reranker_service.py`, `model_supervisor.py`)**:
-   - Prunes 151,934 unused vocabulary rows from `Qwen3-Reranker-0.6B`'s `lm_head` (keeping `[no, yes]`), packs variable-length documents into block-diagonal causal SDPA batches (`<= 512` tokens), accelerates cold boot via parallel `embed`+`rerank` prewarm + scoped 512 MiB `CUDA_CACHE_PATH` + `CUDA_MODULE_LOADING=LAZY` + `2x128` micro-warmup (**2.94 s** embed / **11.19 s** reranker cold startup on RTX 5080), isolates child lifetimes with Win64 Job Objects / POSIX process groups, and steps gracefully along `L0 -> L1 -> L2 -> L3`.
+- **场景一：即插即用替代标准 DSH 记忆插件**
+  可直接替代单功能 DSH 记忆/检索插件，为任意标准 DSH `agent/pre-step` 与 `tools` 通道提供统一的长期记忆与上下文连续性（停用原有记忆插件、挂入本套件即可零代码切换）。自然覆盖日常陪伴（时间锚定、防串人抗污染、温和自然的中文回忆呈现）与工程工作（多跳检索、精确标识符定位、4 小时 TTL 工作折页隔离、`>8 KiB` 工具残留按 KV-Cache 收益裁剪）。
+- **场景二：重度一体化框架的底层记忆底座（如 AuraBot V2 等多角色 / QQ 集成插件）**
+  我们保持诚实边界：重度一体化框架往往包含私有的社交、好感或人设状态总线，本套件**不宣称**零代码替代这些私有情感总线；但此类项目完全可以通过本套件暴露的标准 Cordis 服务（`dshMemoryWorker` / `dshAutoRecall`）或 Worker stdio JSON-RPC，将底层 SQLite WAL 存储、混合检索与重排、写前去重提纯、定向级联遗忘与压缩治理剥离给本底座，上层专注玩法与人设逻辑。
+
+### 套件组成（三插件解耦，可全量或按需挂载）
+
+| 组件 | 职责 |
+| :--- | :--- |
+| `plugins/dsh-memory-panel` | Python Worker 生命周期托管、HTTP/SSE 桥接、反向 RPC 提纯通道、3 标签页侧边栏治理面板（热层 CAS 审批、争议隔离、操作回滚、显式降级横幅） |
+| `plugins/dsh-auto-recall` | `agent/pre-step` 意图门控自动召回、主动检索工具 `dsh_memory_search`（支持 `source`/`section`/`actor`/`offset`）、流式采纳确认与 Qwen3 BPE 证据分级 |
+| `plugins/dsh-continuity` *(可选)* | 证据锚定式压缩手帐 Loom（`【此刻】/【延续】/【近事】` + HMAC `§ops:` 核验）、4 小时工作折页、KV-Cache 感知空闲工具裁剪与遗忘摘要遮罩 |
+| `runtime/sandbox_v2/worker_v2.py` | 独立 Python NDJSON JSON-RPC 2.0 后端：SQLite WAL、同事务 `ShadowConnection` FTS5、7 轮双轨写窗、双 0.6B 检索监督器（`L0→L3`）与级联永久遗忘 |
 
 ---
 
-## Reproducible Benchmarks
+## 1. 3 分钟零显卡（CPU / `L3`）极速跑通
 
-All benchmarks below were executed on the same local machine and saved verbatim in [`benchmarks/results.json`](benchmarks/results.json), [`benchmarks/locomo_results.json`](benchmarks/locomo_results.json), and [`benchmarks/write_pipeline_results.json`](benchmarks/write_pipeline_results.json).
-
-**Measured Environment**: Windows 11 · 24-core CPU · **NVIDIA GeForce RTX 5080 Laptop GPU (16 GiB)** · Python 3.13.15 · PyTorch `2.11.0+cu130` · CUDA `13.0` · `Qwen3-Embedding-0.6B.gguf` (Q8_0 via `llama-server`) + `Qwen3-Reranker-0.6B` (`bfloat16`).
-
-### 1. Dual-0.6B VRAM & Startup Footprint (NVML)
-
-| Stage | NVML Free VRAM | Incremental Delta | Cold Startup |
-| :--- | ---: | ---: | ---: |
-| Idle GPU baseline | 9,388.2 MiB | — | — |
-| + `Qwen3-Embedding-0.6B` (`llama-server` Q8_0) | 8,339.0 MiB | **+1,049.2 MiB** | **2.94 s** |
-| + `Qwen3-Reranker-0.6B` (`reranker_service.py` bf16) | 6,877.9 MiB | **+1,461.1 MiB** | **11.19 s** |
-| **Combined Dual-0.6B Footprint** | 6,877.9 MiB | **2,510.3 MiB (~2.45 GiB)** | — |
-
-> **Cold-start engineering**: Combining scoped 512 MiB `CUDA_CACHE_PATH` (POSIX `0o700` per-UID / symlink-checked) + `CUDA_MODULE_LOADING=LAZY` + `2x128` micro-warmup + parallel `embed`/`rerank` prewarm delivers **`2.94 s`** (`2,938.7 ms`) embed and **`11.19 s`** (`11,189.8 ms`) reranker cold startup on RTX 5080 (`sm_120`) with zero custom model backbone.
-
-### 2. Reranker Engine A/B (Same GPU, Same Weights, 10 Short Docs / Batch, `max_length=384`, 30 Timed Runs)
-
-| Implementation | P50 Latency | P95 Latency | Peak Allocated VRAM | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| Vanilla HF `transformers` (`AutoModelForCausalLM`, full 151,936-row `lm_head`, padded batch) | 59.58 ms | 61.63 ms | 1,502.9 MiB | Standard SDPA baseline |
-| **`reranker_service.py`** (2-row pruned `lm_head` + block-diagonal packed SDPA + TF32) | **41.06 ms** | **52.81 ms** | **1,175.2 MiB** | **1.45× faster P50**, **-327.7 MiB (-21.8%) steady-state peak** |
-
-> **Measurement notes**: `reranker_service.py` loads the checkpoint once during cold startup before pruning `lm_head` down to 2 rows; the `-327.7 MiB` reduction reflects **steady-state inference peak VRAM** (not cold-load peak). With `bfloat16` + CUDA TF32 packed SDPA, the max absolute `yes - no` margin delta vs vanilla `transformers` across the 10 benchmark pairs was `0.25`.
-
-### 3. End-to-End `auto` Recall Latency Across Corpus Scale (30 Queries Each, `budget=1200`)
-
-| Corpus Scale | `L3` (FTS5 Only) P50 / P95 | `L2` (+ Embed-0.6B) P50 / P95 | `L0` (Dual-0.6B + C1) P50 / P95 / P99 |
-| :--- | ---: | ---: | ---: |
-| **1,000 memories** | 25.88 ms / 28.39 ms | 35.87 ms / 39.86 ms | **83.14 ms** / 95.89 ms / 103.44 ms |
-| **5,000 memories** | 25.60 ms / 26.54 ms | 42.57 ms / 45.93 ms | **87.17 ms** / **109.79 ms** / 118.90 ms |
-
-### 4. Bilingual Retrieval & Full-Stack Anti-False-Recall Ablation ([`benchmarks/datasets/retrieval_eval.json`](benchmarks/datasets/retrieval_eval.json): 200 Synthetic Memories, 60 Pos + 60 Hard-Neg Queries)
-
-| Configuration | 60-Pos `active` R@1 / R@3 / MRR | 60-Neg `auto` False-Positive Rate (FPR) | Forbidden Resurrections | P50 Latency |
-| :--- | :--- | :--- | ---: | ---: |
-| `L3` · FTS5 only (backend) | 60.0% / 66.67% / 0.6414 | 95.0% (57/60) | 0 | 74.83 ms (`active`) |
-| `L2` · FTS5 + Embed-0.6B (backend) | 78.33% / 81.67% / 0.8000 | 25.0% (15/60) | 0 | 46.21 ms (`active`) |
-| `L0` · Dual-0.6B + C1 (backend only) | **100.0% / 100.0% / 1.0000** | **0.00% (0/60)** *(down from 35.0% pre-Phase 2B)* | 0 | 145.05 ms (`active`) |
-| **`L0` · Dual-0.6B + real JS `dsh-auto-recall` (full stack)** | **`auto` admission 60/60 (100%), R@1 98.33% / R@3 100.0%** | **0.00% (0/60)** *(chitchat 0%, lexical-trap 0%, entity-mismatch 0%, fiction 0%)* | **0** | 91.76 ms (backend `auto` neg P50; JS gate untimed) |
-
-> **Methodology note**: Synthetic v2 (`200` bilingual daily + engineering memories, `60` positive queries across 6 failure modes, `60` hard-negative traps) evaluates clean distilled memories plus the real JS `planRecallQuery` + `gradeRecallItems` host gate (`benchmarks/eval_host_fpr.mjs`). In Table 4, `L3` ran under `retrieval_profile="v2_safe"` while `L2`/`L0` ran under `"c1_live"` — which explains why `L3` `active` P50 (`74.83 ms`) exceeds `L2` (`46.21 ms`) and `L3` backend FPR is `95.0%`. With Phase 2B two-regime split-conformal `rr_margin` abstention (`AUTO_TAU_STRICT = 2.00`, `AUTO_TAU_CORR = -0.75`), `rr_evidence.premise_flags` (`temporal_conflict`, `digit_conflict`, `unmatched_proper_entity`, `polarity_conflict`), `strict_attr` reranking, counterfactual actor-veto dominance, and zero-dictionary cross-lingual neural corroboration, the full stack recovers **60/60 positives (`missed_count: 0`, `auto` R@1 `98.33%` / R@3 `100.0%`)** while rejecting **60/60 hard negatives (`0.00%` FPR: `21/60` gated by host planner + `39/39` remaining rejected by backend conformal gating)**.
-
-### 5. Public Benchmark: Official LoCoMo-10 ([`benchmarks/run_locomo.py`](benchmarks/run_locomo.py) · [`benchmarks/locomo_results.json`](benchmarks/locomo_results.json))
-
-Evaluated against Snap Research's public [`locomo10.json`](https://github.com/snap-research/locomo) (**`SCHEMA_VERSION = 3`**, `strict_slot_parity = true`, `nltk_porter`, `0` per-conversation regressions > `2.0pp`, **10 long conversations, 272 sessions, 5,882 raw English turns, 5,610 `turn_next` adjacency edges, 1,535 evidence-linked Cat 1–4 QAs + 446 Cat 5 adversarial QAs**, `pipeline: "enriched"`, **zero cloud LLM calls**). Turns are ingested verbatim with parsed real `session_date` timestamps, zero-DDL bi-temporal anchoring, and short-reply adjacency leads — **without** LLM distillation, hyperbolic reinforcement, or multi-turn host planning — keeping this an honest **zero-cloud local-0.6B benchmark**:
-
-| Configuration | Recall@1 | Recall@3 | Recall@6 | Recall@8 | EvR@3 | EvR@5 | EvR@8 | MRR | P50 / P95 Latency |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `L3` · FTS5 only | 27.30% | 48.21% | 58.18% | 61.50% | 43.57% | 50.50% | 55.22% | 0.3909 | 126.62 / 213.94 ms |
-| `L2` · Embed-0.6B hybrid | 40.07% | 58.83% | 66.78% | 69.45% | 52.75% | 58.67% | 62.41% | 0.5046 | 157.29 / 239.40 ms |
-| **`L0` · Dual-0.6B + C1 (Phase 2B `active`)** | **57.13%** (+29.83pp) | **72.83%** (+24.62pp) | **75.11%** (+16.93pp) | **75.83%*** (+14.33pp) | **65.06%** | **66.84%** | **67.69%** | **0.6459** | **206.21 / 369.27 ms** |
-
-**Per-category `L0_dual_0.6b_c1` breakdown (`R@1 / R@3 / R@6 / R@8 / MRR`)**:
-- **Multi-Hop (`282` QAs)**: `50.71% / 70.57% / 76.95% / 78.72% / 0.6109` *(all-evidence `EvR@3 = 41.10%` -> `EvR@5 = 46.53%` -> **`EvR@8 = 48.89%`** via single-GEMM algebraic PRF/residual/diffusion, DF-gated single-hop bridge-entity `clean_fts` probe, `partial_fact` rerank routing, `#11` Pass-2 `16->32` tail expansion, and adaptive `3->8` `active` selection)*
-- **Temporal (`320` QAs)**: `71.56% / 80.63% / 82.50% / 82.50% / 0.7600` *(all-evidence `EvR@8 = 78.36%`, boosted by real `session_date` UTC parsing + zero-DDL `bitemporal.anchor_view()`)*
-- **Open-Domain (`92` QAs)**: `30.43% / 45.65% / 51.09% / 53.26% / 0.3810` *(all-evidence **`EvR@8 = 39.05%`**, with dual-0.6B asymmetric bilingual facet projection `D_F = raw_mat @ F_d.T` / `P_intent`, `route_instruct="clue"`, and interrogative contrastive probes)*
-- **Single-Hop (`841` QAs)**: `56.72% / 73.60% / 74.32% / 74.79% / 0.6433` *(all-evidence `EvR@8 = 73.07%`, with `[Photo: ...]` tail protection and Pass-1 Slot-1 lock)*
-
-> **Held-out locked `test8` transparency** *(conversations `2–9`, `n = 1,304` Cat 1–4 + `n = 375` Cat 5, verified on commit `ec52e73`, `0` per-conversation regressions > `2.0pp`)*: `L0_dual_0.6b_c1` achieves **`R@1 = 57.13%`**, **`R@3 = 73.54%`**, **`R@6 = 75.92%`**, **`R@8 = 76.53%`**, **`EvR@8 = 67.85%`**, **`MRR = 0.6489`** (`Multi-Hop` `R@8 = 80.75%` / `EvR@8 = 49.64%`, `Open-Domain` `R@8 = 54.32%` / `EvR@8 = 40.03%`), and Cat 5 **`auto_recall_abstention_rate = 54.93%`** (`distractor_evidence_hit_at_3 = 13.60%`, `avg_items_returned = 0.667`).
-
-**Category 5 Adversarial Attribution (`446` speaker-swapped unanswerable QAs, `purpose="auto"`, zero category cheating)**:
-
-| Configuration | Auto Abstention Rate | Distractor Evidence Hit@3 | Avg Items Returned | P50 Latency |
-| :--- | ---: | ---: | ---: | ---: |
-| `L3` · FTS5 only | 0.00% | 11.88% | 5.913 | 130.94 ms |
-| `L2` · Embed-0.6B hybrid | 0.00% | 37.22% | 5.928 | 171.52 ms |
-| **`L0` · Dual-0.6B + C1 (`strict_attr` + split-conformal `rr_margin` + actor-veto)** | **55.83%** *(up from 24.66%; **54.93%** on held-out `test8`)* | **12.56%** | **0.650** | **134.70 ms** |
-
-*\*Note: `c1_live` caps `auto` at 3 items and `active` at 3 items by default, expanding `active` up to `min(8, top_k)` on multi-hop cues or `>= 3` distinct high-confidence `(source_group, day)` groups, with core-pinned `16->32` Pass-2 packed-SDPA tail expansion on wide/paginated `active` `L0` queries while locking Pass-1 Slot 1 and isolating `HotPath` EWMA latency to `rerank_pass1_ms`. Two raw turns out of 5,882 (`"basic exercises"`, `"basic supplies"`) triggered the unedited HTTP Basic Auth credential guard (`credential_guarded_turns: 2`). For causal snapshot verification and apples-to-apples end-to-end LoCoMo QA comparison (Snap Research Token-F1/EM via `nltk_porter` + pinned binary LLM-Judge `J-score` with 95% Wilson CI over all `n=1,540` Cat 1–4 QAs and isolated `n=446` Cat 5), `benchmarks/run_locomo.py` ships `--split dev2|test8|all`, `--snapshot-save`, `--fork-from`, `--baseline-report`, `--regression-pp`, `--pipeline raw|enriched`, `--qa-eval`, `--dry-run-cost`, and `--max-cost-usd` via [`benchmarks/locomo_qa_eval.py`](benchmarks/locomo_qa_eval.py).*
-
-### 6. Write-Pipeline Pre-Storage Verification ([`benchmarks/run_write_pipeline.py`](benchmarks/run_write_pipeline.py) · [`benchmarks/write_pipeline_results.json`](benchmarks/write_pipeline_results.json))
-
-| Check | Live 0.6B Result | Measured Detail |
-| :--- | :---: | :--- |
-| Fast/slow dual-track windowing | **PASS** | 7 ordinary turns -> 1 batch task (**85.7% cloud call reduction**); explicit hard rule committed sync to `L_pinned` in **126.4 ms** |
-| Same-transaction `ShadowConnection` `clean_fts` | **PASS** | Immediate FTS parity on commit, zero async index drift |
-| Write noise & demotion gates (5 sub-checks) | **PASS** | Bare anaphora rejected, third-party preference rejected, joke -> `T0_1d`, temporary request -> `T1_7d`, negation flip rejected |
-| `T0` daily quota & hyperbolic cold eviction | **PASS** | `28` attempted -> `25` admitted (`t0_daily_limit`); `5` expired entries swept into `cold_archive` |
-| Live `Qwen3-Embedding-0.6B` auto-merge & supersession | **PASS** | Near-duplicate (`cosine 0.9625`) & single-slot update (`cosine 0.9925`) auto-retired with `single_slot_conflict` link |
-| **Total** | **5 / 5 (100%)** | Reproducible offline via `--fts-only` (4/4) or live with `--model-root` (5/5) |
-
-### 7. Governance Matrix & Automated Test Verification
-
-- **Adversarial Governance & Anti-Hallucination Matrix** (`benchmarks/run_benchmarks.py`): **30 / 30 (100%)** across supersession non-resurrection, anti-hallucination distillation, permanent erasure, stream-abort confirmation safety, hot-layer CAS + correction invariant rollback, and 24h quarantine/cold archive.
-- **Automated Test Suites**: **63 Python tests** (`python -m pytest tests/py`), **93 JS tests** (`npm run test:js` covering `dsh-memory-panel`, `dsh-auto-recall`, and `dsh-continuity`), and **3 real-process E2E tests** (`tests/e2e/full_stack.test.mjs`) mounting the real plugins over a real loopback HTTP/SSE server and real `worker_v2.py` subprocess — Test 1 (`dsh-memory-panel` + `dsh-auto-recall`) is verified in both CPU `L3` mode and live Dual-0.6B GPU `L0` mode (with PID-level verification of zero orphan `llama-server` and `reranker_service.py` child processes after teardown), while Test 2 (reverse load order) and Test 3 (all 3 plugins including `dsh-continuity`) run in CPU `L3` mode.
-
----
-
-## Repository Layout
-
-```text
-dsh-local-memory/
-├── plugins/
-│   ├── dsh-auto-recall/         # Cordis pre-step recall, dsh_memory_search ({actor, offset}), stream adoption
-│   ├── dsh-continuity/          # Evidence-grounded compaction Loom, KV-cache idle pruner, recovery capsule & work fold
-│   └── dsh-memory-panel/        # Worker supervisor, HTTP/SSE bridge, reverse-RPC LLM bridge, 3-tab React UI (client.js)
-├── runtime/
-│   ├── reranker_service.py      # Standalone loopback Qwen3-Reranker-0.6B service (2-row head + packed SDPA)
-│   ├── file_lock.py             # Cross-platform advisory lock (msvcrt / fcntl)
-│   ├── quantities.py            # Normalized ZH/EN quantity parser for grounding & conflict checks
-│   ├── recall_window.py         # Codepoint-exact focus window & Markdown table excerpting
-│   └── sandbox_v2/              # SQLite WAL + flat acyclic retrieval/C1 modules (retrieval*.py, c1*.py) + worker_v2.py
-├── scripts/
-│   ├── build-panel.mjs          # esbuild single-file client.js bundler + node:vm verification
-│   ├── setup-models.py          # Dual-0.6B model asset downloader & SHA-256 manifest verifier
-│   └── audit-privacy.mjs        # Static leak & hygiene scanner
-├── benchmarks/
-│   ├── datasets/retrieval_eval.json
-│   ├── eval_host_fpr.mjs        # Real JS dsh-auto-recall FPR & recall harness
-│   ├── locomo_qa_eval.py        # End-to-end LoCoMo QA Reader + Token-F1/EM + pinned binary LLM-Judge module
-│   ├── run_benchmarks.py        # Hardware A/B, 5k latency, 200-mem retrieval/FPR, 30-case governance
-│   ├── run_locomo.py            # Official Snap Research LoCoMo-10 v3 harness (snapshots, regression gate, --qa-eval)
-│   ├── run_write_pipeline.py    # Write-path windowing, gates, quota, and live 0.6B auto-merge benchmark
-│   ├── results.json
-│   ├── locomo_results.json
-│   └── write_pipeline_results.json
-├── tests/
-│   ├── py/test_memory_engine.py # pytest regression + live stdio JSON-RPC suite
-│   ├── py/test_locomo_eval.py   # LoCoMo v3 harness, UTC bitemporal anchoring & QA evaluator unit tests
-│   ├── js/plugins.test.mjs      # Unit tests for panel + auto-recall + VM client.js check
-│   └── e2e/full_stack.test.mjs  # 3-plugin real-process HTTP/SSE + worker_v2 E2E suite (CPU L3 & optional GPU L0)
-├── requirements.txt             # Core runtime (3 deps: numpy, pydantic, markdown-it-py)
-├── requirements-reranker.txt    # Optional GPU reranker deps (torch, transformers)
-├── requirements-eval.txt        # Optional LoCoMo --qa-eval deps (httpx>=0.27, nltk>=3.9)
-├── examples/                    # Example USER.md, MEMORY.md, aliases.json, cordis.patch.yml, .env
-└── docs/
-    ├── ARCHITECTURE.md
-    └── MODELS.md
-```
-
----
-
-## Quick Start
-
-### Prerequisites
-- **Node.js 22.16+** (tested on Node 24)
-- **Python 3.11+** (tested on Python 3.13)
-- *(Optional, for full `L0` dual-0.6B GPU mode)*: NVIDIA GPU (4+ GiB free VRAM), PyTorch with CUDA, `Qwen3-Embedding-0.6B.gguf` (Q8_0) + `llama-server`, and `Qwen3-Reranker-0.6B`.
-
-### 1. Install Dependencies
+无需 GPU、无需下载任何大模型，纯 SQLite FTS5 (`L3`) 即可完整运行读写、治理、遗忘与压缩连续性。
 
 ```bash
-# Core Python runtime (3 deps: numpy, pydantic, markdown-it-py — CPU / SQLite FTS5 L3 mode + tests)
+# 1. 安装核心 Python 运行时（仅 3 个依赖：numpy / pydantic / markdown-it-py）
 pip install -r requirements.txt
 
-# Optional: GPU Reranker service dependencies (for full dual-0.6B L0 mode)
-pip install -r requirements-reranker.txt
+# 2. 一键只读环境与契约体检（Windows 通常用 python，Linux/macOS 常用 python3）
+python scripts/doctor.py
 
-# Optional: End-to-end LoCoMo QA evaluation dependencies (httpx>=0.27, nltk>=3.9)
-pip install -r requirements-eval.txt
-```
-
-### 2. Verify Locally (Zero GPU Required)
-
-```bash
-# Python runtime, retrieval & LoCoMo harness tests (63 tests)
-python -m pytest tests/py -v
-
-# All Node plugin test suites: dsh-memory-panel + dsh-auto-recall + dsh-continuity (93 tests)
+# 3. 跑本地离线测试与隐私审计（全部零 GPU）
+pip install pytest
+python -m pytest tests/py --ignore=tests/py/test_locomo_eval.py -v
+# 如需运行含 LoCoMo 评测用例的全量测试，请额外安装：pip install -r requirements-eval.txt
 npm run test:js
-
-# 3-plugin real-process E2E suite (3 tests; CPU / L3 mode, set DSH_E2E_MODEL_ROOT for live L0 GPU E2E)
 npm run test:e2e
-
-# Static privacy & hygiene audit
 npm run audit:privacy
-
-# CPU-only benchmarks (write to temp files so checked-in GPU snapshots stay intact)
-python benchmarks/run_benchmarks.py --fts-only --output /tmp/fts-results.json
-python benchmarks/run_write_pipeline.py --fts-only --output /tmp/fts-write.json
 ```
 
-### 3. Enable Full Dual-0.6B Mode (Optional)
+**挂入 DSH**：参考 [`examples/cordis.patch.example.yml`](examples/cordis.patch.example.yml) 与 [`examples/.env.example`](examples/.env.example)，将插件片段合并至你的 DSH profile 配置文件（例如 Windows 的 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml` 或 Linux/macOS 的 `~/.dsh/profiles/<profile>/cordis.patch.yml`）：
 
-See [`docs/MODELS.md`](docs/MODELS.md) for full asset layout and SHA-256 manifest setup:
-
-```bash
-python scripts/setup-models.py --model-root /abs/path/to/models --download-reranker
-# Place Qwen3-Embedding-0.6B.gguf (Q8_0) & llama-server under /abs/path/to/models, then:
-python scripts/setup-models.py --model-root /abs/path/to/models --generate-manifest
-python scripts/setup-models.py --model-root /abs/path/to/models --verify
-
-# Run full GPU dual-0.6B benchmarks & live L0 E2E
-python benchmarks/run_benchmarks.py --model-root /abs/path/to/models
-python benchmarks/run_write_pipeline.py --model-root /abs/path/to/models
-
-# Causal LoCoMo-10 v3 evaluation (frozen snapshot, dev2/test8/all split & regression gating)
-python benchmarks/run_locomo.py --model-root /abs/path/to/models --pipeline enriched --split all --snapshot-save /tmp/locomo-snap
-python benchmarks/run_locomo.py --model-root /abs/path/to/models --fork-from /tmp/locomo-snap --split test8 --baseline-report benchmarks/locomo_results.json --regression-pp 2.0
-# Optional: estimate or run apples-to-apples end-to-end LoCoMo QA Reader + Judge (requires requirements-eval.txt + API key)
-python benchmarks/run_locomo.py --split dev2 --pipeline enriched --qa-eval --dry-run-cost
-DSH_E2E_MODEL_ROOT=/abs/path/to/models npm run test:e2e
-```
-
-### 4. Wire into DeepSeek Harness (DSH)
-
-Copy and adapt [`examples/cordis.patch.example.yml`](examples/cordis.patch.example.yml) and [`examples/.env.example`](examples/.env.example) into your DSH profile. All three plugins (`dsh-memory-panel`, `dsh-auto-recall`, `dsh-continuity`) can be mounted together or incrementally (`dsh-continuity` is optional and discovers `dshMemoryWorker` automatically when mounted).
-
-To rebuild `plugins/dsh-memory-panel/client.js` after editing TSX files under `src-client/`:
-
-```bash
-npm install --no-save esbuild
-npm run build:panel
-```
+- **路径要求**：`dbPath`、`hotDir`、`workerScript`、`dataDir` 均需使用**绝对路径**（不要写 `~`）。
+- **Windows / Linux `python` 差异**：留空 `pythonBin` 时会自动按平台探测（Windows 优先 `%LOCALAPPDATA%\Programs\Python\Python313/312/311\python.exe` 再回退 `python`，Linux/macOS 默认 `python3`）；若使用 Conda/venv，请显式设置 `pythonBin` 或环境变量 `DSH_PYTHON_BIN`。
+- **纯 CPU `L3` 模式**：保持不配置 `modelAssetRoot`，并显式设置 `prewarmModels: false`（或环境变量 `DSH_MEM_NO_PREWARM=1`；否则默认会尝试预热本地模型），面板将平静显示 `就绪 (L3)`，无误报警。
+- **修改面板前端 TSX 后重建单文件 `client.js`** *(仅开发者需要)*：`npm install --no-save esbuild && npm run build:panel`。
 
 ---
 
-## Scope, Design Focus & Roadmap
+## 2. 一页 `L3 → L0` 双 0.6B 最小升级步骤
 
-- **Purpose-built for single-user DSH workspaces (1k–50k memories)**: Optimized for local SQLite WAL reliability, low VRAM (~2.45 GiB / `2,510.3 MiB`), and zero external database servers rather than multi-tenant cloud RAG clusters.
-- **Platform focus**: Child-process lifetime isolation supports both Win64 Job Objects (Windows) and POSIX process groups (Linux/macOS). Automated CUDA `llama-server` supervision is validated on Windows + CUDA 12/13; Linux/macOS run CPU `L3` out of the box and can point `modelAssetRoot` at a local POSIX `llama-server` binary.
-- **Language profile**: Deterministic grounding, negation, bi-temporal date anchoring, speaker attribution, and compaction Loom heuristics support Chinese and bilingual ZH/EN technical/daily conversations, with neural 0.6B embeddings and cross-encoding bridging cross-lingual and English retrieval while preserving warm, natural Chinese phrasing in daily `auto` chat.
-- **Optional Future Enhancements**:
-  - **Grounded facet cards (`window_distill` v2)**: Optional write-time facet extraction (`facet_card`) paired with `derived_from` dual-index fusion (verified verbatim against source turns) for implicit Open-Domain / Multi-Hop reasoning without altering raw verbatim storage.
+具备 NVIDIA GPU（建议空闲显存 `>= 4 GiB`，RTX 5080 实测双 0.6B 增量合计约 **2.45 GiB / 2,510.3 MiB**）时，按以下 3 步升级至全能力 `L0` 模式（详见 [`docs/MODELS.md`](docs/MODELS.md)）：
+
+```bash
+# 1. 安装模型下载助手与本地重排依赖（请确保 PyTorch 匹配本机 CUDA 版本）
+pip install -r requirements-setup.txt -r requirements-reranker.txt
+
+# 2. 预演并一键下载双 0.6B 权重 + llama-server + 生成 SHA-256 清单 + 自动校验
+python scripts/setup-models.py --model-root /abs/path/to/models --download-all --dry-run
+python scripts/setup-models.py --model-root /abs/path/to/models --download-all --hf-mirror https://hf-mirror.com
+# 注：--llama-tag <tag> 可锁定 llama.cpp 版本；亦支持 --download-embed / --download-llama / --download-reranker 分步拉取
+```
+
+3. **在 `cordis.patch.yml` 中启用 `L0` 并自检**：
+   - 在 `dsh-memory-panel` 中配置 `modelAssetRoot: /abs/path/to/models`、`prewarmModels: true`，并**同时**在 `dsh-memory-panel` 与 `dsh-auto-recall` 下取消注释 `retrieval_profile: c1_live`。
+   - 重启 DSH 后执行只读体检，确认 `models` 为 `L0_ready`、`database` 索引就绪：
+     ```bash
+     python scripts/doctor.py --db /abs/path/to/mem_v2.sqlite --model-root /abs/path/to/models
+     ```
 
 ---
 
-## Acknowledgments & Upstream References
+## 3. 实测核验的 DSH 多版本兼容矩阵
 
-- Built for the [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) plugin ecosystem and informed by DSH community memory patterns (`dsh-remembers`, `dsh-conversation-memory`, `RestRegular/dsh-memory`, `dsh-plain-memory`).
-- Uses the Apache-2.0 [`Qwen3`](https://huggingface.co/Qwen) tokenizer (`plugins/dsh-auto-recall/lib/assets/tokenizer.json`) and supports local `Qwen3-Embedding-0.6B` / `Qwen3-Reranker-0.6B` weights via [`llama.cpp`](https://github.com/ggml-org/llama.cpp) and PyTorch.
-- Public retrieval evaluation uses the Snap Research [`LoCoMo`](https://github.com/snap-research/locomo) dataset (fetched on demand into a temp cache and never redistributed in this repository).
+| DSH 版本 / 运行组件 | 支持状态 | 实测核验细节与边界说明 |
+| :--- | :--- | :--- |
+| **DSH `0.3.0-rc.2` – `0.3.0-rc.5`** *(当前桌面推送版)* | **完全支持** | 已逐包源码核验：内置 `client.js` 单参 `factory(require)`、`'tool-calls'` 流式终态确认与 PTC 工具 schema 兼容；要求 Node `>= 22.16.0`（Desktop `0.3.0-rc.5` 内置 Node `24.22.3`） |
+| **DSH `0.4.0-alpha.1`** *(上游最新版 `e018ed8b`)* | **核心运行时已适配** | 已适配：`agent/request-error` + `agent/request-finish` 双监听、`<recent-messages>` 顺序词法剥离与新版序言、`host: 'independent'` 远程 SSH/exec-host 支持、`connection:authentication` + `connection.authentication` 双键兼容（含 LIFO 释放）、相对路径 SSE（`dsh-mem/events`）。需 Node `^24.22.3 \|\| >=26.13.1`。**诚实边界**：Standard Schema `Config` 运行与同步均正常，仅 `dsh config schema` 诊断标为 `unsupported`；与实验性 `@deepseek-ai/dsh-tool-session-query` 零工具名冲突可共存 |
+| **Python 运行时** | `>= 3.11` *(测试于 `3.13`)* | 核心仅 3 个依赖（`numpy`、`pydantic`、`markdown-it-py`）；`scripts/backup-restore.py` 100% 纯标准库 |
+| **SQLite 存储** | `user_version=4` / `meta.schema_version='5'` | WAL 模式，零外部数据库服务；迁移前自动通过 `VACUUM main INTO` 生成 `.vN.bak` 一致性快照 |
+| **可选 GPU 栈 (`L0`)** | Windows + NVIDIA CUDA 12/13 已实测 | `Qwen3-Embedding-0.6B` (Q8_0 `llama-server`) + `Qwen3-Reranker-0.6B` (`bfloat16` PyTorch)；Linux/macOS 开箱支持 CPU `L3` 并可指向本机 POSIX `llama-server` |
 
-## License
+---
 
-[MIT](LICENSE)
+## 4. 本地运维 4 件套（零新增重框架）
+
+1. **一键只读体检 [`scripts/doctor.py`](scripts/doctor.py)**
+   检查 Python/Node 环境、8 组跨语言契约文件哈希（`credentials.json`、`owner-date.json`、`policy.json`、`markers.json`、`privacy-fields.json`、`qwen-single-han.b64`、`sqlite-stores.json`、`rerank-instructs.json`）、SQLite `?mode=ro` 完整性（WAL/FTS/向量/embedding 模型签名漂移/墓碑复活抽查）、热层字节上限与凭据检查、模型资产校验，以及结构化脱敏 trace 查看：
+   ```bash
+   python scripts/doctor.py --db /abs/path/to/mem_v2.sqlite --hot-dir /abs/path/to/runtime --model-root /abs/path/to/models
+   python scripts/doctor.py --trace-log /abs/path/to/auto-recall.jsonl --request-id <requestId-or-turnId> --json
+   ```
+2. **在线 WAL 原子备份与安全恢复 [`scripts/backup-restore.py`](scripts/backup-restore.py)**（100% 纯标准库）
+   使用 `sqlite3.Connection.backup()` 在线热备 + `PRAGMA quick_check` + SHA-256 清单（默认拒绝输出到仓库目录内）；`verify` 严防路径穿越/符号链接/未登记成员；`restore` 先验证再自动生成 `.pre-restore.<timestamp>.bak` 回滚点，内置 **`forgetEpoch` 防删后复活护栏**（拒绝用旧备份覆写更高 `forgetEpoch` 的目标库，除非显式 `--allow-forget-rollback`），恢复后自动清理陈旧 `-wal`/`-shm` 并执行 `governance_audit` 与索引核验。
+   ```bash
+   npm run backup -- backup --db /abs/path/to/mem_v2.sqlite --hot-dir /abs/path/to/runtime --continuity-dir /abs/path/to/continuity --out /abs/path/outside-repo/mem-backup.tar.gz
+   npm run backup -- verify --archive /abs/path/outside-repo/mem-backup.tar.gz
+   npm run backup -- restore --archive /abs/path/outside-repo/mem-backup.tar.gz --db /abs/path/to/mem_v2.sqlite --hot-dir /abs/path/to/runtime --continuity-dir /abs/path/to/continuity --force
+   # 如需加密导出，可直接对备份归档接 age / gpg（例：age -p -o mem-backup.tar.gz.age mem-backup.tar.gz）
+   ```
+3. **显式 `L0–L3` 降级告警与跨层脱敏 Trace**
+   `health.status` 输出索引感知的 `retrieval_health`（同时覆盖模型故障、索引脏/缺表、embedding 模型哈希漂移），面板顶部以琥珀色 `降级 L1/L2/L3` 胶囊 + 横幅提示，有意纯 CPU `L3` 则显示平静 `就绪 (L3)`。`requestId`/`turnId` 贯穿 `dsh-auto-recall` → `worker_v2.py` → `auto-recall.jsonl` → 面板 `InjectTab`；日志默认按 **`5 MiB` / `3` 份**自动轮转、POSIX `0o600` 权限，递归清理嵌套凭据，且 `noTrace` / `privateMode` 下严格零落盘。
+4. **遗忘闭环与数据安全落盘**
+   永久删除返回**仅含匿名计数的回执**、跨三插件广播 `forgetEpoch` 并遮罩历史压缩摘要，收尾即时执行 `PRAGMA wal_checkpoint(TRUNCATE)` 避免已删明文滞留 WAL；数据库结构升级前自动落盘 `.vN.bak` 快照。
+
+---
+
+## 5. 核心基准摘要（RTX 5080 实测，零篡改直出）
+
+实测环境：Windows 11 · 24-core CPU · **NVIDIA GeForce RTX 5080 Laptop GPU (16 GiB)** · Python 3.13.15 · PyTorch `2.11.0+cu130` · CUDA `13.0`。完整分项、消融、竞品口径说明与复现命令见 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**（原始结果见 [`benchmarks/results.json`](benchmarks/results.json)、[`benchmarks/locomo_results.json`](benchmarks/locomo_results.json)、[`benchmarks/write_pipeline_results.json`](benchmarks/write_pipeline_results.json)）。
+
+| 评测维度 | `L3` (纯 FTS5) | `L2` (+ Embed-0.6B) | `L0` (双 0.6B + C1) | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **显存增量 / 冷启动 (NVML)** | 0 MiB / — | +1,049.2 MiB / 2.94 s | **+2,510.3 MiB (~2.45 GiB)** / 11.19 s (重排) | 2 行裁剪 `lm_head` + 打包 SDPA：P50 **1.45×** 提速、常态峰值 **-327.7 MiB** |
+| **5,000 条语料 `auto` 延迟 (P50 / P95)** | 25.60 / 26.54 ms | 42.57 / 45.93 ms | **87.17 / 109.79 ms** (P99 118.90 ms) | `budget=1200`，30 次查询实测 |
+| **200 条双语合成检索 (60 正 / 60 难负)** | R@3 `66.67%` · FPR `95.0%` | R@3 `81.67%` · FPR `25.0%` | 后端 R@3 **`100.0%`** · FPR **`0.00%`**<br>全链路 `auto` R@3 **`100.0%`** (R@1 `98.33%`) · FPR **`0.00% (0/60)`** | 含真实 JS `dsh-auto-recall` 门控；被遗忘条目复活 `0` 次 |
+| **官方 LoCoMo-10 v3 (Cat 1–4, 1,535 QA)** | R@3 `48.21%` · R@8 `61.50%` | R@3 `58.83%` · R@8 `69.45%` | **R@1 `57.13%` · R@3 `72.83%` · R@8 `75.83%` · EvR@8 `67.69%` · MRR `0.6459`** | 零云端 LLM 调用；严格 held-out `test8` R@8 **`76.53%`**，0 回归 > 2pp |
+| **LoCoMo-10 v3 Cat 5 对抗归因 (446 QA)** | 弃权 `0.00%` | 弃权 `0.00%` | **弃权 `55.83%`** (`test8` `54.93%`) · 干扰命中@3 `12.56%` | `purpose="auto"`，平均返回 `0.650` 条 |
+| **治理对抗矩阵 / 写链路验证** | 治理 30/30 · 写链路 4/4 | — | **治理 `30/30 (100%)` · 写链路 `5/5 (100%)`** | 7 轮批窗减省 **85.7%** 云端调用；硬规则 **126.4 ms** 同步落 `L_pinned` |
+
+---
+
+## 6. 高频故障排查与卸载清理
+
+| 现象 | 常见原因 | 排查 / 解决方式 |
+| :--- | :--- | :--- |
+| 面板提示 `降级 L1/L2/L3` 或 `model_sig_mismatch` | 模型目录缺文件、哈希校验失败、显存不足触发迟滞卸重排，或替换了不同签名的 GGUF | 运行 `python scripts/doctor.py --db ... --model-root ...` 查看具体 `reason`；更换 GGUF 后需按 [`docs/MODELS.md`](docs/MODELS.md) 重建影子向量索引 |
+| 启动报 `python` 找不到或 `ModuleNotFoundError` | Windows/Linux 默认解释器不同或未装到目标环境 | 在 `cordis.patch.yml` 显式配置 `pythonBin`（或 `DSH_PYTHON_BIN`），并在该解释器执行 `pip install -r requirements.txt` |
+| `--download-llama` 找不到 Windows CUDA 12 包 | 上游 `llama.cpp` 最新 release 资产命名变动 | 传入 `--llama-tag <release-tag>` 锁定已知含 CUDA 12 构建的版本，或先用 `--dry-run` 预演 |
+| `backup-restore.py restore` 报 `forgetEpoch` 拒绝 | 备份归档的 `forgetEpoch` 低于当前库，恢复会导致已永久遗忘记忆复活 | 优先使用更新的备份；仅在明确知情且确需回滚时传入 `--allow-forget-rollback` |
+| DSH `0.4.0` 下 `dsh-continuity` 报 `instruction_mismatch` | 上游或内置压缩插件改写了默认压缩指令 | 检查 `dsh-compaction-basic` 配置（详见 [`examples/cordis.patch.example.yml`](examples/cordis.patch.example.yml)）；未匹配时将自动安全回退原生摘要 |
+
+**卸载与清理**：
+1. 从 DSH `cordis.patch.yml` 移除 `memory-panel`、`auto-recall`、`continuity` 节点并重启 DSH（进程退出时 Win64 Job Object / POSIX 进程组会自动回收全部子进程）。
+2. 如需彻底删除本地数据，手动移除你配置的 `dbPath`（及同目录 `-wal`/`-shm`、`runtime/` 热层文件、`auto-recall.jsonl*`）、`continuity` 数据目录与 `modelAssetRoot` 模型目录（删除前建议先用 `backup-restore.py backup` 留存一份离线归档）。
+
+---
+
+## 文档导航与 Roadmap
+
+- **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — 完整 RTX 5080 评测表、合成 200 条与 LoCoMo-10 v3 全类分解、竞品口径说明及复现命令
+- **[`docs/MODELS.md`](docs/MODELS.md)** — 双 0.6B 目录布局、`setup-models.py` 镜像/锁版本/缓存清理、模型签名漂移检测与非 CUDA 说明
+- **[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** — 系统拓扑、迁前快照、索引感知降级、跨层脱敏 trace、级联遗忘与 DSH `0.3.x / 0.4.0` 适配架构
+- **[`CHANGELOG.md`](CHANGELOG.md)** — `v0.2.0` 与 `v0.1.0` 版本变更日志
+
+**Roadmap（按需迭代，克制不画饼）**：
+- **后台蓝绿影子向量重建 CLI**：在更换 embedding 模型或出现 `model_sig_mismatch` 时支持零停机双表重建与原子切换。
+- **多 Profile 并发隔离压测**：覆盖多 DSH profile 共享宿主机时的锁竞争、独立模型缓存与配额边界验证。
+- **写时 Grounded Facet 卡片（`window_distill` v2）**：面向隐式 Open-Domain / Multi-Hop 推理的可选写时事实卡片与原文双索引融合（严格原文逐字校对，不篡改原始记录）。
+
+## 致谢与许可
+
+- 为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai) 插件生态构建，参考了社区记忆模式与实践经验。
+- 内置 Apache-2.0 [`Qwen3`](https://huggingface.co/Qwen) 分词器（`plugins/dsh-auto-recall/lib/assets/tokenizer.json`），本地神经检索支持 `Qwen3-Embedding-0.6B` / `Qwen3-Reranker-0.6B`（基于 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) 与 PyTorch）。
+- 公开长对话评测使用 Snap Research [`LoCoMo`](https://github.com/snap-research/locomo) 数据集（按需拉取至临时缓存，本仓库不二次分发数据集）。
+
+许可证：[MIT](LICENSE)

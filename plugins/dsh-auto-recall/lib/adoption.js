@@ -40,7 +40,7 @@ export function admission(exposure, text, sid, turn, attempt = 1) {
   };
 }
 
-const successfulEnds = new Set(['completed', 'stop', 'end_turn', 'tool_calls']);
+const successfulEnds = new Set(['completed', 'stop', 'end_turn', 'tool-calls', 'tool_calls']);
 const failures = new Set(['abort', 'aborted', 'error', 'failed', 'cancelled', 'canceled', 'timeout', 'refused', 'refusal', 'interrupted']);
 function observeOutput(state, event) {
   const part = event?.chunk ?? event;
@@ -62,8 +62,10 @@ function observeOutput(state, event) {
     if (typeof delta === 'string' && state.text.length < 8)
       state.text += delta.replace(/[\s\p{Cf}]/gu, '').slice(0, 8-state.text.length);
   }
-  if (['tool-result', 'step/end', 'finish-step'].includes(part.type) && !part.isError && part.ok !== false
-      && part.success !== false && (part.type === 'tool-result' || part.success || reasons.some(r => successfulEnds.has(r)))) {
+  if (part.isError || part.ok === false || part.success === false) return;
+  if (part.type === 'tool-call-delta' || (part.type === 'block-end' && part.block?.type === 'tool-call')) state.tool = true;
+  if (['tool-result', 'step/end', 'finish-step'].includes(part.type)
+      && (part.type === 'tool-result' || part.success || reasons.some(r => successfulEnds.has(r)))) {
     const output = part.output ?? part.result;
     if (typeof output === 'string' ? output.trim() : output && !output.error && output.ok !== false
         && Object.keys(output).length) state.tool = true;

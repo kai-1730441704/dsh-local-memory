@@ -7,6 +7,23 @@ import { MicroBar } from './PanelCards';
 
 const h = React.createElement;
 
+const retrievalReasons: Record<string, string> = {
+  l3_lockout: '已锁定为全文检索',
+  gpu_disabled: 'GPU 已禁用',
+  embed_timeout: '向量检索超时',
+  embed_unavailable: '向量模型不可用',
+  rerank_timeout: '重排超时',
+  rerank_unavailable: '重排模型不可用',
+  hot_path_l1: '重排耗时较长，已缩小候选范围',
+  hot_path_l2: '暂时跳过重排',
+  hot_path_l3: '向量模型尚未就绪，暂用全文检索',
+  index_missing_tables: '检索索引表缺失',
+  model_sig_mismatch: '嵌入模型版本变更（需重建向量）',
+  dirty_fts: '词法索引待同步',
+  index_not_ready: '词法索引未就绪',
+  vectors_not_ready: '向量索引未就绪',
+};
+
 export const sections = [
   ['memories', '记忆库'],
   ['inject', '注入与热层'],
@@ -33,11 +50,16 @@ export function Toolbar({ features, setDebug }: { features: Features; setDebug(v
   }
 
   const workerState = overview?.state || 'WARMING';
+  const retrievalHealth = overview?.retrievalHealth || overview?.retrieval_health || null;
+  const retrievalDegraded = workerState === 'READY' && retrievalHealth?.degraded;
+  const reason = retrievalHealth?.reason || retrievalHealth?.last_fallback || '检索能力受限';
+  const reasonText = Object.hasOwn(retrievalReasons, reason) ? retrievalReasons[reason] : String(reason);
   const degradedReason = overview?.degradedReason || null;
   const autoState = overview?.autoRecall?.state || {};
   const autoCfg = overview?.autoRecall?.config || {};
   const latency = autoState.lastLatencyMs ? `${Math.round(autoState.lastLatencyMs)}ms` : '0ms';
 
+  const l0IndexIssue = Boolean(retrievalDegraded && retrievalHealth?.level === 'L0');
   let statusLabel = `● 就绪 ${latency}`;
   let statusColor = 'var(--mem-ok)';
   if (workerState === 'WARMING') {
@@ -46,6 +68,11 @@ export function Toolbar({ features, setDebug }: { features: Features; setDebug(v
   } else if (workerState === 'DEGRADED') {
     statusLabel = '● 热层降级';
     statusColor = 'var(--mem-danger)';
+  } else if (retrievalDegraded) {
+    statusLabel = l0IndexIssue ? `● 索引异常 (L0) ${latency}` : `● 降级 ${retrievalHealth.level} ${latency}`;
+    statusColor = 'var(--mem-warn)';
+  } else if (workerState === 'READY' && retrievalHealth?.level === 'L3') {
+    statusLabel = `● 就绪 (L3) ${latency}`;
   } else if (autoCfg.enabled === false) {
     statusLabel = '● 注入关闭';
     statusColor = 'var(--mem-text-muted)';
@@ -70,7 +97,7 @@ export function Toolbar({ features, setDebug }: { features: Features; setDebug(v
         { className: 'mem-l0-top' },
         h(
           'span',
-          { className: 'mem-status-pill', role: 'status' },
+          { className: 'mem-status-pill', role: 'status', style: retrievalDegraded ? { color: statusColor } : undefined },
           h('span', { className: 'mem-dot', style: { background: statusColor } }),
           h('span', null, statusLabel),
         ),
@@ -132,6 +159,11 @@ export function Toolbar({ features, setDebug }: { features: Features; setDebug(v
         }),
       ),
     ),
+
+    retrievalDegraded &&
+      h('div', { className: 'mem-degraded-bar', role: 'status' },
+        h('span', { style: { overflowWrap: 'anywhere' } },
+          l0IndexIssue ? `检索索引异常（L0）：${reasonText}` : `检索已降级至 ${retrievalHealth.level}：${reasonText}`)),
 
     (workerState === 'DEGRADED' || Boolean(degradedReason)) &&
       h(

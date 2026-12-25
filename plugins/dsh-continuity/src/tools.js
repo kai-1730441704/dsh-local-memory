@@ -1,6 +1,7 @@
 export function registerTools(tools, defineTool, continuity) {
   return tools.register(defineTool({
     name: 'continuity_manage',
+    host: 'independent',
     description: 'Inspect continuity diagnostics or manage the current session checkpoint and drift metrics.',
     parameters: {
       action: { type: 'string', required: true,

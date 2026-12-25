@@ -54,6 +54,7 @@ export function createRpcActions({
             ...health,
             ...overviewPolicy(),
             local_models: health.local_models ?? null,
+            retrievalHealth: health.retrieval_health ?? null,
             degraded: health.state === 'DEGRADED',
             degradedReason: health.warmup_error || worker.getDegradedReason() || null,
             nextRetryAt: worker.getNextRetryAt(),
@@ -159,7 +160,15 @@ export function createRpcActions({
           4000,
           { allowDuringForget: sandbox },
         );
-        return sandbox ? governance.erase(send) : send();
+        const result = await (sandbox ? governance.erase(send) : send());
+        if (permanent && result?.permanent === true) {
+          const receipt = {};
+          for (const key of ['ok', 'permanent', 'forgetEpoch', 'epoch', 'index_generation', 'removed', 'tombstones', 'mirrors']) {
+            if (Object.hasOwn(result, key)) receipt[key] = result[key];
+          }
+          return receipt;
+        }
+        return result;
       }
       case 'unretire': {
         const res = await governanceCall('memory.unretire', sandboxParams, 4000);

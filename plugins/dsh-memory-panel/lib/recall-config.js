@@ -82,6 +82,7 @@ export function createRecallConfig({ ctx, config, worker, hotDir }) {
       state: worker.getState() === 'WARMING' ? 'WARMING' : 'DEGRADED',
       degraded: true,
       degradedReason: issueMsg,
+      retrievalHealth: { level: 'L3', degraded: true, reason: issueMsg },
       nextRetryAt: worker.getNextRetryAt(),
       epoch: 0,
       db_bytes: 0,

@@ -225,7 +225,11 @@ def _repair(conn):
 
 
 def ensure_schema(conn, *, read_only=False, allow_v4=False, check_target=None):
-    read_only = read_only or getattr(conn, "read_only", False)
+    read_only = (
+        read_only
+        or getattr(conn, "read_only", False)
+        or bool(conn.execute("PRAGMA query_only").fetchone()[0])
+    )
     guard = check_target or _guard_default_db
     app, version = _identity(conn)
     if allow_v4 and not app and detect_v4(conn):
@@ -245,8 +249,15 @@ def ensure_schema(conn, *, read_only=False, allow_v4=False, check_target=None):
 
 
 def _prepare(conn, spec, *, check_target=None):
+    if not spec.get("read_only") and conn.execute("PRAGMA query_only").fetchone()[0]:
+        spec = {**spec, "read_only": True}
     if not spec.get("read_only"):
         (check_target or _guard_default_db)(conn)
+        if "db_path" not in spec:
+            main_path = next((row[2] for row in conn.execute("PRAGMA database_list").fetchall()
+                              if row[1] == "main" and row[2]), None)
+            if main_path:
+                spec = {**spec, "db_path": main_path}
     result = prepare_schema(conn, spec)
     if not result["read_only"]:
         execute_all(conn, ("PRAGMA main.journal_mode=WAL;",))

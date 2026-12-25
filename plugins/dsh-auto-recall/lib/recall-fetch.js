@@ -1,5 +1,30 @@
 import { RECALL_POLICY } from './policy-tuning.js';
 import { sanitizeTraceItems } from './decision.js';
+import { containsCredential } from './auth-gate.js';
+
+// Older workers may omit the echo. Validate host-supplied IDs even on skipped calls.
+function traceId(value) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return id && [...id].length <= 64 && !containsCredential(id) ? id : null;
+}
+
+export function recallTraceIds(params, result) {
+  return {
+    requestId: traceId(result?.request_id ?? params?.requestId),
+    turnId: traceId(params?.turnId),
+  };
+}
+
+export function retrievalTraceFields(params, result, runtimeState, fallbackReason = null) {
+  const level = result?.level ?? null;
+  const embedFallback = result?.embed_fallback ?? null;
+  const rerankFallback = result?.rerank_fallback ?? null;
+  if (runtimeState) {
+    runtimeState.lastLevel = level;
+    runtimeState.lastFallback = embedFallback || rerankFallback || fallbackReason;
+  }
+  return { ...recallTraceIds(params, result), level, embedFallback, rerankFallback };
+}
 
 function resolveAuthorizedRoute(payload, agent) {
   // A route must be a complete pair from one live source.
@@ -76,6 +101,7 @@ export function traceRecallOutcome(plan, outcome, {
   const { worker, cleanedQuery, queryPlan, isShadow, canAssociate } = plan;
   const { elapsedMs, onTime, included } = timing;
   const { fallback, rawItems, grade, associationDrops } = candidates;
+  if (runtimeConfig.privateMode || runtimeConfig.noTraceMode || plan.exposure?.privateMode || plan.exposure?.noTrace) return;
   if (!fallback) {
     runtimeState.status = 'READY';
     runtimeState.lastError = null;
@@ -83,8 +109,10 @@ export function traceRecallOutcome(plan, outcome, {
   runtimeState.lastLatencyMs = elapsedMs;
 
   const hasPrivateItems = rawItems.some((it) => it?.privacy === 'private');
+  const fallbackReason = outcome.fallbackReason || (fallback ? state : null);
   pushTrace({
     channel,
+    ...retrievalTraceFields(plan.params, outcome.res, runtimeState, fallbackReason),
     query: traceQueryValue(cleanedQuery, hasPrivateItems || runtimeConfig.privateMode, worker),
     queryMode: queryPlan.mode,
     ...intent,
@@ -99,18 +127,15 @@ export function traceRecallOutcome(plan, outcome, {
     backendUsed: outcome.res?.backend_used || 'auto',
     prewarmHit: outcome.res?.prewarm_hit === true,
     embedMs: outcome.res?.embed_ms ?? null,
-    embedFallback: outcome.res?.embed_fallback ?? null,
     rerankPrepMs: outcome.res?.rerank_prep_ms ?? null,
-    level: outcome.res?.level ?? null,
     rerankModelUsed: outcome.res?.rerank_model_used || null,
     rerankMs: outcome.res?.rerank_ms ?? null,
-    rerankFallback: outcome.res?.rerank_fallback || null,
     injected: isShadow ? 0 : included.length,
     shadowCandidates: isShadow ? included.length : 0,
     tokens: onTime ? formatted.tokens : 0,
     elapsedMs,
     fallback,
-    fallbackReason: outcome.fallbackReason || (fallback ? state : null),
+    fallbackReason,
     recallState: state || null,
     items: sanitizeTraceItems(included, runtimeConfig.logRawText && !isV2(worker)),
   });

@@ -150,6 +150,7 @@ class Continuity {
     }, GLOBAL));
     this.track(this.ctx.on('agent/pre-step', (payload, next) => this.preStep(payload, next), PREPEND));
     this.track(this.ctx.on('agent/request-error', (payload, next) => this.requestError(payload, next), PREPEND));
+    this.track(this.ctx.on('agent/request-finish', (payload, next) => this.requestFinish(payload, next), PREPEND));
     this.install(['systemPrompt'], (ctx) => ctx.systemPrompt.context({
       name: CAPSULE_NAME, order: 205, required: true, interpolate: false,
       text: (context) => this.renderCapsule(context),

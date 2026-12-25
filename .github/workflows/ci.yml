@@ -7,7 +7,16 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -16,6 +25,7 @@ jobs:
           node-version: "22"
 
       - uses: actions/setup-python@v5
+        id: setup-py
         with:
           python-version: "3.13"
 
@@ -24,6 +34,11 @@ jobs:
 
       - name: Release hygiene audit
         run: node scripts/audit-privacy.mjs
+
+      - name: Smoke check Ops CLIs (doctor & setup-models dry-run)
+        run: |
+          python -B scripts/doctor.py --json
+          python -B scripts/setup-models.py --download-all --dry-run
 
       - name: Run Python core test suite (CPU / FTS5 mode, zero extra deps)
         env:
@@ -38,12 +53,15 @@ jobs:
       - name: Run full-stack real-process E2E suite (3 plugins + worker_v2, CPU / L3 mode)
         env:
           DSH_MEM_NO_PREWARM: "1"
+          DSH_PYTHON_BIN: ${{ steps.setup-py.outputs.python-path }}
         run: node --test tests/e2e/*.test.mjs
 
       - name: Run CPU-only FTS5, write-pipeline & 30-case governance benchmarks
+        env:
+          CI_TMP: ${{ runner.temp }}
         run: |
-          python benchmarks/run_benchmarks.py --fts-only --output /tmp/dsh-mem-ci-bench.json
-          python benchmarks/run_write_pipeline.py --fts-only --output /tmp/dsh-mem-ci-write.json
+          python benchmarks/run_benchmarks.py --fts-only --output "$CI_TMP/dsh-mem-ci-bench.json"
+          python benchmarks/run_write_pipeline.py --fts-only --output "$CI_TMP/dsh-mem-ci-write.json"
 
       - name: Install optional LoCoMo QA evaluation dependencies
         run: python -m pip install -r requirements-eval.txt

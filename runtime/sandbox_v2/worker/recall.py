@@ -164,8 +164,18 @@ def handle_recall_prewarm(self, params):
     }
 
 
+def _trace_id(self, params, key):
+    value = self._text(params, key, "").strip()
+    if len(value) > 64 or security.contains_credential(value):
+        raise JsonRpcError(-32602, f"invalid {key}")
+    return value
+
+
 def handle_recall_query(self, params, *, deadline=None, _retry=False):
     query = self._text(params, "query", "").strip()
+    request_id = _trace_id(self, params, "requestId")
+    turn_id = _trace_id(self, params, "turnId")
+    echo = {"request_id": request_id} if request_id else {}
     session = self._session(params, optional=True)
     purpose = params.get("purpose", "auto")
     profile = params.get("retrieval_profile", self.retrieval_profile)
@@ -292,7 +302,9 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
                 or (session and forgotten(self._conn, session_id=session))
             ):
                 return {
+                    **echo,
                     "recall_state": "stale",
+                    "forgetEpoch": epoch(self._conn),
                     "items": [],
                     "cold_matches": [],
                     "snapshot_retries": int(_retry),
@@ -309,7 +321,15 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
             return result
         if "gray_count" in metadata:
             self._gray_rr_count = getattr(self, "_gray_rr_count", 0) + metadata.pop("gray_count")
-        metadata.setdefault("level", level)
+        eff_level = metadata.setdefault("level", level)
+        # Publish only after inference has revalidated the retrieval snapshot.
+        if not shielded and not self._no_trace(params):
+            self._last_retrieval = {
+                "level": eff_level,
+                "embed_fallback": metadata.get("embed_fallback"),
+                "rerank_fallback": metadata.get("rerank_fallback"),
+                "ts": time.time(),
+            }
         if rank and not metadata.get("prewarm_rerank_hit") and (
             metadata.get("rerank_model_used") or metadata.get("rerank_fallback")
         ):
@@ -400,14 +420,14 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
         and session
         and current
         and (items or cold_matches)
-        and params.get("turnId")
+        and turn_id
         and auth_ok
     ):
         confirmation_id = uuid4().hex
         binding = {
             "session_id": session,
-            "turnId": params["turnId"],
-            "requestId": params.get("requestId") or uuid4().hex,
+            "turnId": turn_id,
+            "requestId": request_id or uuid4().hex,
             "attempt": params.get("attempt", 1),
             **({"authVersion": auth_version} if auth_version is not None else {}),
             "forgetEpoch": epoch(self._conn),
@@ -437,6 +457,7 @@ def handle_recall_query(self, params, *, deadline=None, _retry=False):
             self._pending_recalls.pop(next(iter(self._pending_recalls)))
         self._pending_recalls[confirmation_id] = pending
     return {
+        **echo,
         "retrieval_profile": profile,
         "forgetEpoch": epoch(self._conn),
         "prewarmHit": bool(metadata.get("prewarm_embed_hit") or metadata.get("prewarm_rerank_hit")),
